@@ -202,6 +202,52 @@ func TestBatchSendReceiveRaw(t *testing.T) {
 	}
 }
 
+func TestBatchKeepUnsentCompaction(t *testing.T) {
+	batchSize, maxPktLen := 4, 8
+	b := &Batch{
+		batchSize: batchSize,
+		maxPktLen: maxPktLen,
+		pkts:      make([]byte, batchSize*maxPktLen),
+		pktLens:   make([]int, batchSize),
+		addrs:     make([]sockaddrInet4Raw, batchSize),
+		iovs:      make([]unix.Iovec, batchSize),
+		msgs:      make([]mmsghdr, batchSize),
+	}
+	for i := 0; i < batchSize; i++ {
+		b.iovs[i].Base = &b.pkts[i*maxPktLen]
+	}
+	// Queue 4 packets, each a single distinct byte with a distinct dst.
+	for i := 0; i < batchSize; i++ {
+		b.pkts[i*maxPktLen] = byte(i + 1)
+		b.pktLens[i] = 1
+		b.iovs[i].SetLen(1)
+		b.addrs[i].Addr = [4]byte{byte(i), 0, 0, 1}
+	}
+	b.count = batchSize
+
+	// Simulate the first two messages sent; the tail [2,4) must move to front.
+	b.keepUnsent(2, 4)
+	if b.count != 2 {
+		t.Fatalf("count = %d, want 2", b.count)
+	}
+	if b.pkts[0] != 3 || b.pkts[maxPktLen] != 4 {
+		t.Fatalf("compacted bytes = %d,%d, want 3,4", b.pkts[0], b.pkts[maxPktLen])
+	}
+	if b.pktLens[0] != 1 || b.pktLens[1] != 1 {
+		t.Fatalf("compacted lens = %d,%d, want 1,1", b.pktLens[0], b.pktLens[1])
+	}
+	if b.addrs[0].Addr != ([4]byte{2, 0, 0, 1}) || b.addrs[1].Addr != ([4]byte{3, 0, 0, 1}) {
+		t.Fatalf("compacted addrs = %v,%v", b.addrs[0].Addr, b.addrs[1].Addr)
+	}
+
+	// sent == 0 means nothing progressed: the whole batch stays queued.
+	b.count = batchSize
+	b.keepUnsent(0, batchSize)
+	if b.count != batchSize {
+		t.Fatalf("keepUnsent(0,n) count = %d, want %d", b.count, batchSize)
+	}
+}
+
 func TestBatchAutoFlush(t *testing.T) {
 	if sendmmsgAddr == 0 {
 		t.Skip("sendmmsg not available")

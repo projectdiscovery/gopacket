@@ -89,6 +89,18 @@ func NewBatch(fd socketFD, batchSize, maxPktLen int) *Batch {
 // Add copies pkt into the batch and sets the destination IPv4 address.
 // When the batch is full, it is flushed automatically.
 func (b *Batch) Add(pkt []byte, dstIP [4]byte) error {
+	// A prior Flush may have left an unsent tail (congestion), so the batch can
+	// already be full on entry. Drain it before appending so we never index past
+	// the buffer; if the kernel is still saturated report the error rather than
+	// overwriting queued-but-unsent packets.
+	if b.count >= b.batchSize {
+		if err := b.Flush(); err != nil {
+			return err
+		}
+		if b.count >= b.batchSize {
+			return syscall.EAGAIN
+		}
+	}
 	i := b.count
 	off := i * b.maxPktLen
 	n := copy(b.pkts[off:off+b.maxPktLen], pkt)
@@ -104,13 +116,15 @@ func (b *Batch) Add(pkt []byte, dstIP [4]byte) error {
 
 // Flush sends all queued packets via sendmmsg. If the kernel performs
 // a partial send (fewer messages than requested), Flush retries the
-// remaining messages.
+// remaining messages. On a mid-batch error (typically ENOBUFS/EAGAIN when the
+// qdisc is full) the still-unsent messages are compacted to the front of the
+// batch and kept queued, so a caller that backs off re-sends them on the next
+// Flush instead of silently dropping up to batchSize-1 probes.
 func (b *Batch) Flush() error {
 	if b.count == 0 {
 		return nil
 	}
 	n := b.count
-	b.count = 0
 
 	sent := 0
 	for sent < n {
@@ -124,15 +138,41 @@ func (b *Batch) Flush() error {
 		runtime.KeepAlive(b)
 		// sendmmsg returns -1 on error; errno is only meaningful then.
 		if int(r1) < 0 {
+			b.keepUnsent(sent, n)
 			return syscall.Errno(errno)
 		}
 		cnt := int(r1)
 		if cnt == 0 {
+			b.keepUnsent(sent, n)
 			return syscall.EAGAIN
 		}
 		sent += cnt
 	}
+	b.count = 0
 	return nil
+}
+
+// keepUnsent compacts the messages in [sent, n) to the front of the batch and
+// sets count to the number kept, so the next Flush retransmits them. The iov
+// Base pointers are pinned to fixed buffer offsets at construction, so only the
+// packet bytes, lengths and destination addresses need to move.
+func (b *Batch) keepUnsent(sent, n int) {
+	if sent == 0 {
+		b.count = n
+		return
+	}
+	rem := n - sent
+	for k := 0; k < rem; k++ {
+		src := sent + k
+		ln := b.pktLens[src]
+		srcOff := src * b.maxPktLen
+		dstOff := k * b.maxPktLen
+		copy(b.pkts[dstOff:dstOff+ln], b.pkts[srcOff:srcOff+ln])
+		b.pktLens[k] = ln
+		b.iovs[k].SetLen(ln)
+		b.addrs[k].Addr = b.addrs[src].Addr
+	}
+	b.count = rem
 }
 
 // Len returns the number of packets currently queued.
