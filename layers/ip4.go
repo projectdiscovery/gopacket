@@ -14,7 +14,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 type IPv4Flag uint8

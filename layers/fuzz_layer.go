@@ -8,7 +8,7 @@ package layers
 import (
 	"encoding/binary"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // FuzzLayer is a fuzz target for the layers package of gopacket

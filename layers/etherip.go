@@ -8,7 +8,7 @@ package layers
 
 import (
 	"encoding/binary"
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // EtherIP is the struct for storing RFC 3378 EtherIP packet headers.

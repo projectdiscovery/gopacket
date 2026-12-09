@@ -2,8 +2,8 @@
 
 set -ev
 
-go get github.com/Mzack9999/gopacket
-go get github.com/Mzack9999/gopacket/layers
-go get github.com/Mzack9999/gopacket/tcpassembly
-go get github.com/Mzack9999/gopacket/reassembly
-go get github.com/Mzack9999/gopacket/pcapgo
+go get github.com/projectdiscovery/gopacket
+go get github.com/projectdiscovery/gopacket/layers
+go get github.com/projectdiscovery/gopacket/tcpassembly
+go get github.com/projectdiscovery/gopacket/reassembly
+go get github.com/projectdiscovery/gopacket/pcapgo

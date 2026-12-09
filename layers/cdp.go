@@ -17,7 +17,7 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // CDPTLVType is the type of each TLV value in a CiscoDiscovery packet.

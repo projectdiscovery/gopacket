@@ -10,7 +10,7 @@ import (
 	"errors"
 	"fmt"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // TLSAlertLevel defines the alert level data type

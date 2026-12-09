@@ -24,11 +24,11 @@ import (
 	"net"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/examples/util"
-	"github.com/Mzack9999/gopacket/layers"
-	"github.com/Mzack9999/gopacket/pcap"
-	"github.com/Mzack9999/gopacket/routing"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/examples/util"
+	"github.com/projectdiscovery/gopacket/layers"
+	"github.com/projectdiscovery/gopacket/pcap"
+	"github.com/projectdiscovery/gopacket/routing"
 )
 
 // scanner handles scanning a single IP address.

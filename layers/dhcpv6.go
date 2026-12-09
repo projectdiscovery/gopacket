@@ -11,7 +11,7 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // DHCPv6MsgType represents a DHCPv6 operation

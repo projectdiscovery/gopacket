@@ -17,9 +17,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/examples/util"
-	"github.com/Mzack9999/gopacket/pcap"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/examples/util"
+	"github.com/projectdiscovery/gopacket/pcap"
 )
 
 var iface = flag.String("i", "eth0", "Interface to write packets to")

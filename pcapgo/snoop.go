@@ -13,8 +13,8 @@ import (
 	"io"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/layers"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
 )
 
 const snoopMagic uint64 = 0x736e6f6f70000000 //8 byte in big endian

@@ -11,9 +11,9 @@ package main
 import (
 	"flag"
 	"fmt"
-	"github.com/Mzack9999/gopacket/dumpcommand"
-	"github.com/Mzack9999/gopacket/examples/util"
-	"github.com/Mzack9999/gopacket/pcap"
+	"github.com/projectdiscovery/gopacket/dumpcommand"
+	"github.com/projectdiscovery/gopacket/examples/util"
+	"github.com/projectdiscovery/gopacket/pcap"
 	"log"
 	"os"
 	"strings"

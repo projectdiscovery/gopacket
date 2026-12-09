@@ -20,7 +20,7 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 const errorBufferSize = 256

@@ -9,7 +9,7 @@ package layers
 import (
 	"errors"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // TLSAppDataRecord contains all the information that each AppData Record types should have

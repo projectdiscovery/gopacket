@@ -10,7 +10,7 @@ package main
 
 import (
 	"fmt"
-	"github.com/Mzack9999/gopacket/bytediff"
+	"github.com/projectdiscovery/gopacket/bytediff"
 )
 
 var sliceA = []byte{

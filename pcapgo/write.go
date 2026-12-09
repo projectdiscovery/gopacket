@@ -12,8 +12,8 @@ import (
 	"io"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/layers"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
 )
 
 // Writer wraps an underlying io.Writer to write packet data in PCAP

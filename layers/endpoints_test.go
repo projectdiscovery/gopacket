@@ -10,7 +10,7 @@ import (
 	"net"
 	"testing"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 func TestNewIPEndpoint(t *testing.T) {

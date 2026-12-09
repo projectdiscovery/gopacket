@@ -16,9 +16,9 @@ import (
 	"os"
 	"strings"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/layers"
-	"github.com/Mzack9999/gopacket/pcap"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
+	"github.com/projectdiscovery/gopacket/pcap"
 )
 
 var input = flag.String("i", "", "Input filename")

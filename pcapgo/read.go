@@ -16,8 +16,8 @@ import (
 	"bufio"
 	"compress/gzip"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/layers"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
 )
 
 // Reader wraps an underlying io.Reader to read packet data in PCAP

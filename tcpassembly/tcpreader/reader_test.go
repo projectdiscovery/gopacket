@@ -9,9 +9,9 @@ package tcpreader
 import (
 	"bytes"
 	"fmt"
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/layers"
-	"github.com/Mzack9999/gopacket/tcpassembly"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
+	"github.com/projectdiscovery/gopacket/tcpassembly"
 	"io"
 	"net"
 	"testing"

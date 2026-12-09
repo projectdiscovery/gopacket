@@ -16,9 +16,9 @@ import (
 	"os"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/ip4defrag"
-	"github.com/Mzack9999/gopacket/layers" // pulls in all layers decoders
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/ip4defrag"
+	"github.com/projectdiscovery/gopacket/layers" // pulls in all layers decoders
 )
 
 var (

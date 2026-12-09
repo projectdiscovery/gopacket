@@ -12,7 +12,7 @@ import (
 	"fmt"
 	"net"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // DHCPOp rerprents a bootp operation

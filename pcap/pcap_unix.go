@@ -21,8 +21,8 @@ import (
 	"unsafe"
 
 	"github.com/ebitengine/purego"
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/layers"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
 	"golang.org/x/sys/unix"
 )
 

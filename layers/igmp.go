@@ -13,7 +13,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 type IGMPType uint8

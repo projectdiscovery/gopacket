@@ -19,7 +19,7 @@ import (
 	"os"
 	"time"
 
-	"github.com/Mzack9999/gopacket/pcap"
+	"github.com/projectdiscovery/gopacket/pcap"
 )
 
 var mode = flag.String("mode", "basic", "One of: basic,filtered,timestamp")

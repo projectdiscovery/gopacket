@@ -47,7 +47,7 @@ package tcpreader
 
 import (
 	"errors"
-	"github.com/Mzack9999/gopacket/tcpassembly"
+	"github.com/projectdiscovery/gopacket/tcpassembly"
 	"io"
 )
 

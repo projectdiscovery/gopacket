@@ -16,8 +16,8 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/bytediff"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/bytediff"
 )
 
 var testSimpleTCPPacket = []byte{

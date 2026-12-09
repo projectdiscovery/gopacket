@@ -9,7 +9,7 @@ package layers
 import (
 	"errors"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // An AGUEVar1 header is mostly imaginary, having a length of 0 in its serialized form.

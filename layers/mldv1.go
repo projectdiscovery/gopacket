@@ -14,7 +14,7 @@ import (
 	"net"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // MLDv1Message represents the common structure of all MLDv1 messages

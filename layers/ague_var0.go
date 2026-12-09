@@ -9,7 +9,7 @@ package layers
 import (
 	"errors"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // AGUEVar0 represents a packet encoded with Generic UDP Encapsulation.

@@ -1,4 +1,4 @@
-module github.com/Mzack9999/gopacket
+module github.com/projectdiscovery/gopacket
 
 go 1.24.0
 

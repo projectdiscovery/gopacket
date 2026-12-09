@@ -14,9 +14,9 @@ import (
 	"testing"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/bytediff"
-	"github.com/Mzack9999/gopacket/layers"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/bytediff"
+	"github.com/projectdiscovery/gopacket/layers"
 )
 
 func TestNotFrag(t *testing.T) {

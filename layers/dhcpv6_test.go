@@ -10,7 +10,7 @@ import (
 	"bytes"
 	"testing"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 func TestDHCPv6EncodeRequest(t *testing.T) {

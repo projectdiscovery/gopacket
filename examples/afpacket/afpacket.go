@@ -16,13 +16,13 @@ import (
 	"runtime/pprof"
 	"time"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/afpacket"
-	"github.com/Mzack9999/gopacket/layers"
-	"github.com/Mzack9999/gopacket/pcap"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/afpacket"
+	"github.com/projectdiscovery/gopacket/layers"
+	"github.com/projectdiscovery/gopacket/pcap"
 	"golang.org/x/net/bpf"
 
-	_ "github.com/Mzack9999/gopacket/layers"
+	_ "github.com/projectdiscovery/gopacket/layers"
 )
 
 var (

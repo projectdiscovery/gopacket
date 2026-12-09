@@ -13,8 +13,8 @@ import (
 	"log"
 	"os"
 
-	"github.com/Mzack9999/gopacket"
-	"github.com/Mzack9999/gopacket/pcapgo"
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/pcapgo"
 )
 
 func main() {

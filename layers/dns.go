@@ -13,7 +13,7 @@ import (
 	"net"
 	"strings"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // DNSClass defines the class associated with a request/response.  Different DNS

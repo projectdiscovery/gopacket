@@ -16,7 +16,7 @@ import (
 	"reflect"
 	"testing"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 // Test the function getIPv4OptionSize when the ipv4 has no options

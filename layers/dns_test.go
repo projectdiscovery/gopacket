@@ -12,7 +12,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/Mzack9999/gopacket"
+	"github.com/projectdiscovery/gopacket"
 )
 
 func FuzzDecodeFromBytes(f *testing.F) {
