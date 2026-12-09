@@ -4,11 +4,12 @@
 // that can be found in the LICENSE file in the root of the source
 // tree.
 
+//go:build ignore
 // +build ignore
 
 // This binary handles creating string constants and function templates for enums.
 //
-//  go run gen.go | gofmt > enums_generated.go
+//	go run gen2.go | gofmt > enums_generated.go
 package main
 
 import (
@@ -37,37 +38,37 @@ import (
 var funcsTmpl = template.Must(template.New("foo").Parse(`
 // Decoder calls {{.Name}}Metadata.DecodeWith's decoder.
 func (a {{.Name}}) Decode(data []byte, p gopacket.PacketBuilder) error {
-	return {{.Name}}Metadata[a].DecodeWith.Decode(data, p)
+	if int(a) < {{.Num}} {
+		if metadata := {{.Name}}Metadata[a]; metadata.DecodeWith != nil {
+			return metadata.DecodeWith.Decode(data, p)
+		}
+	}
+
+	return fmt.Errorf("Unable to decode {{.Name}} %d", a)
 }
+
 // String returns {{.Name}}Metadata.Name.
 func (a {{.Name}}) String() string {
-	return {{.Name}}Metadata[a].Name
+	if int(a) < {{.Num}} {
+		if metadata := {{.Name}}Metadata[a]; metadata.DecodeWith != nil {
+			return metadata.Name
+		}
+	}
+
+	return "Unknown{{.Name}}"
 }
 // LayerType returns {{.Name}}Metadata.LayerType.
 func (a {{.Name}}) LayerType() gopacket.LayerType {
-	return {{.Name}}Metadata[a].LayerType
+	if int(a) < {{.Num}} {
+		if metadata := {{.Name}}Metadata[a]; metadata.DecodeWith != nil {
+			return metadata.LayerType
+		}
+	}
+
+	return 0
 }
 
-type errorDecoderFor{{.Name}} int
-func (a *errorDecoderFor{{.Name}}) Decode(data []byte, p gopacket.PacketBuilder) error {
-  return a
-}
-func (a *errorDecoderFor{{.Name}}) Error() string {
-  return fmt.Sprintf("Unable to decode {{.Name}} %d", int(*a))
-}
-
-var errorDecodersFor{{.Name}} [{{.Num}}]errorDecoderFor{{.Name}}
 var {{.Name}}Metadata [{{.Num}}]EnumMetadata
-
-func initUnknownTypesFor{{.Name}}() {
-  for i := 0; i < {{.Num}}; i++ {
-    errorDecodersFor{{.Name}}[i] = errorDecoderFor{{.Name}}(i)
-    {{.Name}}Metadata[i] = EnumMetadata{
-      DecodeWith: &errorDecodersFor{{.Name}}[i],
-      Name: "Unknown{{.Name}}",
-    }
-  }
-}
 `))
 
 func main() {
@@ -77,7 +78,7 @@ func main() {
 		Name string
 		Num  int
 	}{
-		{"LinkType", 256},
+		{"LinkType", 277},
 		{"EthernetType", 65536},
 		{"PPPType", 65536},
 		{"IPProtocol", 256},
@@ -91,9 +92,6 @@ func main() {
 	}
 
 	fmt.Println("func init() {")
-	for _, t := range types {
-		fmt.Printf("initUnknownTypesFor%s()\n", t.Name)
-	}
 	fmt.Println("initActualTypeData()")
 	fmt.Println("}")
 	for _, t := range types {

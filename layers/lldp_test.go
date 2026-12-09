@@ -12,22 +12,23 @@ import (
 )
 
 // testPacketLLDP is the packet:
-//   13:03:20.982430 LLDP, length 222: Switch1
-//   	0x0000:  0180 c200 000e 001b 1b02 e61f 88cc 0208  ................
-//   	0x0010:  0773 7769 7463 6831 0409 0770 6f72 742d  .switch1...port-
-//   	0x0020:  3030 3106 0200 1408 2d53 6965 6d65 6e73  001.....-Siemens
-//   	0x0030:  2c20 5349 4d41 5449 4320 4e45 542c 2045  ,.SIMATIC.NET,.E
-//   	0x0040:  7468 6572 6e65 7420 5377 6974 6368 2050  thernet.Switch.P
-//   	0x0050:  6f72 7420 3031 0a07 5377 6974 6368 310c  ort.01..Switch1.
-//   	0x0060:  4c53 6965 6d65 6e73 2c20 5349 4d41 5449  LSiemens,.SIMATI
-//   	0x0070:  4320 4e45 542c 2053 4341 4c41 4e43 4520  C.NET,.SCALANCE.
-//   	0x0080:  5832 3132 2d32 2c20 3647 4b35 2032 3132  X212-2,.6GK5.212
-//   	0x0090:  2d32 4242 3030 2d32 4141 332c 2048 573a  -2BB00-2AA3,.HW:
-//   	0x00a0:  2037 2c20 4657 3a20 5634 2e30 320e 0400  .7,.FW:.V4.02...
-//   	0x00b0:  8000 8010 1405 018d 5100 be02 0000 0001  ........Q.......
-//   	0x00c0:  082b 0601 0401 81c0 6efe 0800 0ecf 0200  .+......n.......
-//   	0x00d0:  0000 00fe 0a00 0ecf 0500 1b1b 02e6 1efe  ................
-//   	0x00e0:  0900 120f 0103 6c00 0010 0000            ......l.....
+//
+//	13:03:20.982430 LLDP, length 222: Switch1
+//		0x0000:  0180 c200 000e 001b 1b02 e61f 88cc 0208  ................
+//		0x0010:  0773 7769 7463 6831 0409 0770 6f72 742d  .switch1...port-
+//		0x0020:  3030 3106 0200 1408 2d53 6965 6d65 6e73  001.....-Siemens
+//		0x0030:  2c20 5349 4d41 5449 4320 4e45 542c 2045  ,.SIMATIC.NET,.E
+//		0x0040:  7468 6572 6e65 7420 5377 6974 6368 2050  thernet.Switch.P
+//		0x0050:  6f72 7420 3031 0a07 5377 6974 6368 310c  ort.01..Switch1.
+//		0x0060:  4c53 6965 6d65 6e73 2c20 5349 4d41 5449  LSiemens,.SIMATI
+//		0x0070:  4320 4e45 542c 2053 4341 4c41 4e43 4520  C.NET,.SCALANCE.
+//		0x0080:  5832 3132 2d32 2c20 3647 4b35 2032 3132  X212-2,.6GK5.212
+//		0x0090:  2d32 4242 3030 2d32 4141 332c 2048 573a  -2BB00-2AA3,.HW:
+//		0x00a0:  2037 2c20 4657 3a20 5634 2e30 320e 0400  .7,.FW:.V4.02...
+//		0x00b0:  8000 8010 1405 018d 5100 be02 0000 0001  ........Q.......
+//		0x00c0:  082b 0601 0401 81c0 6efe 0800 0ecf 0200  .+......n.......
+//		0x00d0:  0000 00fe 0a00 0ecf 0500 1b1b 02e6 1efe  ................
+//		0x00e0:  0900 120f 0103 6c00 0010 0000            ......l.....
 var testPacketLLDP = []byte{
 	0x01, 0x80, 0xc2, 0x00, 0x00, 0x0e, 0x00, 0x1b, 0x1b, 0x02, 0xe6, 0x1f, 0x88, 0xcc, 0x02, 0x08,
 	0x07, 0x73, 0x77, 0x69, 0x74, 0x63, 0x68, 0x31, 0x04, 0x09, 0x07, 0x70, 0x6f, 0x72, 0x74, 0x2d,
@@ -85,5 +86,109 @@ func TestPacketLLDP(t *testing.T) {
 func BenchmarkDecodePacketLLDP(b *testing.B) {
 	for i := 0; i < b.N; i++ {
 		gopacket.NewPacket(testPacketLLDP, LinkTypeEthernet, gopacket.NoCopy)
+	}
+}
+
+// TestLLDPOrgSpecificShortInfo checks that the Decode methods, which run
+// outside of the panic recovery in NewPacket, don't read past the end of an
+// Org Specific TLV that is one byte shorter than the fields they use.
+func TestLLDPOrgSpecificShortInfo(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		tlv     LLDPOrgSpecificTLV
+		decode  func(*LinkLayerDiscoveryInfo) error
+		wantErr bool
+	}{
+		{
+			name:    "8021/VLANName",
+			tlv:     LLDPOrgSpecificTLV{IEEEOUI8021, LLDP8021SubtypeVLANName, []byte{0x00, 0x64}},
+			decode:  func(l *LinkLayerDiscoveryInfo) error { _, err := l.Decode8021(); return err },
+			wantErr: true,
+		},
+		{
+			name:    "8021/ProtocolIdentity",
+			tlv:     LLDPOrgSpecificTLV{IEEEOUI8021, LLDP8021SubtypeProtocolIdentity, []byte{0x03, 0x88, 0x8e}},
+			decode:  func(l *LinkLayerDiscoveryInfo) error { _, err := l.Decode8021(); return err },
+			wantErr: true,
+		},
+		{
+			name:   "8023/MDIPower",
+			tlv:    LLDPOrgSpecificTLV{IEEEOUI8023, LLDP8023SubtypeMDIPower, []byte{0x07, 0x01, 0x00, 0x00, 0x00, 0x01, 0x00}},
+			decode: func(l *LinkLayerDiscoveryInfo) error { _, err := l.Decode8023(); return err },
+		},
+		{
+			name:    "Media/LocationAddress",
+			tlv:     LLDPOrgSpecificTLV{IEEEOUIMedia, uint8(LLDPMediaTypeLocation), []byte{byte(LLDPLocationFormatAddress), 0x03, 0x02, 'U'}},
+			decode:  func(l *LinkLayerDiscoveryInfo) error { _, err := l.DecodeMedia(); return err },
+			wantErr: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.decode(&LinkLayerDiscoveryInfo{OrgTLVs: []LLDPOrgSpecificTLV{tc.tlv}})
+			if (err != nil) != tc.wantErr {
+				t.Errorf("got error %v, want error: %v", err, tc.wantErr)
+			}
+		})
+	}
+}
+
+// lldpMgmtAddress returns an LLDPDU whose Management Address TLV holds value.
+func lldpMgmtAddress(value []byte) []byte {
+	data := []byte{
+		0x02, 0x07, 0x04, 0x00, 0x01, 0x30, 0xf9, 0xad, 0xa0, // Chassis ID
+		0x04, 0x04, 0x05, 0x31, 0x2f, 0x31, // Port ID
+		0x06, 0x02, 0x00, 0x78, // TTL
+		byte(LLDPTLVMgmtAddress)<<1 | byte(len(value)>>8), byte(len(value)),
+	}
+	data = append(data, value...)
+	return append(data, 0x00, 0x00) // End
+}
+
+// TestLLDPMgmtAddressLengths: the address and OID string lengths of the
+// Management Address TLV were added in uint8, so sums of 256 or more wrapped
+// past the length check, and a zero address length sliced [2:1].
+func TestLLDPMgmtAddressLengths(t *testing.T) {
+	for _, test := range []struct {
+		mlen, olen byte
+		wantErr    bool
+	}{
+		{5, 0, false},
+		{0, 0, true}, // the address string length counts the subtype byte
+		{248, 0, true},
+		{249, 0, true}, // mlen+7 does not fit in a byte
+		{255, 0, true},
+		{5, 243, true},
+		{5, 244, true}, // mlen+7+olen does not fit in a byte
+		{5, 255, true},
+	} {
+		value := []byte{test.mlen, 0x01, 0x0a, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00, 0x07, test.olen}
+		p := gopacket.NewPacket(lldpMgmtAddress(value), LayerTypeLinkLayerDiscovery, gopacket.DecodeOptions{SkipDecodeRecovery: true})
+		if gotErr := p.ErrorLayer() != nil; gotErr != test.wantErr {
+			t.Errorf("lengths %d, %d: got error %v, want error %v", test.mlen, test.olen, p.ErrorLayer(), test.wantErr)
+		}
+	}
+
+	// The offsets behind a long address do not fit in a byte either.
+	value := make([]byte, 511)
+	value[0] = 254
+	value[1] = byte(IANAAddressFamilyDNS)
+	copy(value[255:], []byte{0x02, 0x00, 0x00, 0x00, 0x07, 250})
+	for i := 261; i < len(value); i++ {
+		value[i] = 'o'
+	}
+	p := gopacket.NewPacket(lldpMgmtAddress(value), LayerTypeLinkLayerDiscovery, gopacket.DecodeOptions{SkipDecodeRecovery: true})
+	if p.ErrorLayer() != nil {
+		t.Fatal("Failed to decode packet:", p.ErrorLayer().Error())
+	}
+	got := p.Layer(LayerTypeLinkLayerDiscoveryInfo).(*LinkLayerDiscoveryInfo).MgmtAddress
+	want := LLDPMgmtAddress{
+		Subtype:          IANAAddressFamilyDNS,
+		Address:          value[2:255],
+		InterfaceSubtype: LLDPInterfaceSubtypeifIndex,
+		InterfaceNumber:  7,
+		OID:              string(value[261:]),
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("LLDP management address processing failed:\ngot  :\n%#v\n\nwant :\n%#v\n\n", got, want)
 	}
 }

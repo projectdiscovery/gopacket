@@ -4,13 +4,14 @@
 // that can be found in the LICENSE file in the root of the source
 // tree.
 
+//go:build ignore
 // +build ignore
 
 // This binary pulls the list of known MAC
 // prefixes from IEEE and writes them out to a go file which is compiled
 // into gopacket.  It should be run as follows:
 //
-//  go run gen.go | gofmt > valid_mac_prefixes.go
+//	go run gen.go | gofmt > valid_mac_prefixes.go
 package main
 
 import (
@@ -46,7 +47,7 @@ var ValidMACPrefixMap = validMACPrefixMap
 var validMACPrefixMap = map[[3]byte]string{
 `
 
-var url = flag.String("url", "http://standards-oui.ieee.org/oui/oui.txt", "URL to fetch MACs from")
+var url = flag.String("url", "https://standards-oui.ieee.org/oui/oui.txt", "URL to fetch MACs from")
 
 type mac struct {
 	prefix  [3]byte
@@ -62,7 +63,16 @@ func (m macs) Swap(i, j int)      { m[i], m[j] = m[j], m[i] }
 func main() {
 	flag.Parse()
 	fmt.Fprintf(os.Stderr, "Fetching MACs from %q\n", *url)
-	resp, err := http.Get(*url)
+
+	// Create request with custom User-Agent to avoid being blocked
+	req, err := http.NewRequest("GET", *url, nil)
+	if err != nil {
+		panic(err)
+	}
+	req.Header.Set("User-Agent", "Mozilla/5.0 (compatible; gopacket-macs-generator/1.0)")
+
+	client := &http.Client{}
+	resp, err := client.Do(req)
 	if err != nil {
 		panic(err)
 	}

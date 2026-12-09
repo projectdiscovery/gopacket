@@ -22,10 +22,6 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
-	"github.com/projectdiscovery/gopacket"
-	"github.com/projectdiscovery/gopacket/layers"
-	"github.com/projectdiscovery/gopacket/pcap"
-	"github.com/projectdiscovery/gopacket/tcpassembly"
 	"io"
 	"io/ioutil"
 	"net/http"
@@ -33,6 +29,11 @@ import (
 	"runtime"
 	"runtime/pprof"
 	"time"
+
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
+	"github.com/projectdiscovery/gopacket/pcap"
+	"github.com/projectdiscovery/gopacket/tcpassembly"
 )
 
 var decodeLazy *bool = flag.Bool("lazy", false, "If true, use lazy decoding")

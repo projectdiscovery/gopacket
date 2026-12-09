@@ -57,11 +57,11 @@ const magicGzip2 = 0x8b
 // read from it at this point.
 // If the file format is not supported an error is returned
 //
-//  // Create new reader:
-//  f, _ := os.Open("/tmp/file.pcap")
-//  defer f.Close()
-//  r, err := NewReader(f)
-//  data, ci, err := r.ReadPacketData()
+//	// Create new reader:
+//	f, _ := os.Open("/tmp/file.pcap")
+//	defer f.Close()
+//	r, err := NewReader(f)
+//	data, ci, err := r.ReadPacketData()
 func NewReader(r io.Reader) (*Reader, error) {
 	ret := Reader{r: r}
 	if err := ret.readHeader(); err != nil {
@@ -78,9 +78,11 @@ func (r *Reader) readHeader() error {
 	}
 
 	if gzipMagic[0] == magicGzip1 && gzipMagic[1] == magicGzip2 {
-		if r.r, err = gzip.NewReader(br); err != nil {
+		gzipReader, err := gzip.NewReader(br)
+		if err != nil {
 			return err
 		}
+		r.r = &eofAfterError{r: gzipReader}
 	} else {
 		r.r = br
 	}
@@ -118,12 +120,23 @@ func (r *Reader) readHeader() error {
 	return nil
 }
 
+// maxCaptureLength is the longest record the reader takes. Writers that do
+// not truncate to the snap length they declare (dpkt, older versions of this
+// package) produce longer records; tcpdump and Wireshark read those up to
+// their own maximum snap length, as the SetSnaplen comment describes.
+func (r *Reader) maxCaptureLength() int {
+	if r.snaplen > eagerReadMax {
+		return int(r.snaplen)
+	}
+	return eagerReadMax
+}
+
 // ReadPacketData reads next packet from file.
 func (r *Reader) ReadPacketData() (data []byte, ci gopacket.CaptureInfo, err error) {
 	if ci, err = r.readPacketHeader(); err != nil {
 		return
 	}
-	if ci.CaptureLength > int(r.snaplen) {
+	if ci.CaptureLength > r.maxCaptureLength() {
 		err = fmt.Errorf("capture length exceeds snap length: %d > %d", ci.CaptureLength, r.snaplen)
 		return
 	}
@@ -131,8 +144,7 @@ func (r *Reader) ReadPacketData() (data []byte, ci gopacket.CaptureInfo, err err
 		err = fmt.Errorf("capture length exceeds original packet length: %d > %d", ci.CaptureLength, ci.Length)
 		return
 	}
-	data = make([]byte, ci.CaptureLength)
-	_, err = io.ReadFull(r.r, data)
+	data, err = readFull(r.r, ci.CaptureLength)
 	return data, ci, err
 }
 
@@ -145,7 +157,7 @@ func (r *Reader) ZeroCopyReadPacketData() (data []byte, ci gopacket.CaptureInfo,
 	if ci, err = r.readPacketHeader(); err != nil {
 		return
 	}
-	if ci.CaptureLength > int(r.snaplen) {
+	if ci.CaptureLength > r.maxCaptureLength() {
 		err = fmt.Errorf("capture length exceeds snap length: %d > %d", ci.CaptureLength, r.snaplen)
 		return
 	}
@@ -154,12 +166,14 @@ func (r *Reader) ZeroCopyReadPacketData() (data []byte, ci gopacket.CaptureInfo,
 		return
 	}
 
+	if !eagerRead(ci.CaptureLength) {
+		data, err = readFull(r.r, ci.CaptureLength)
+		r.packetBuf = data
+		return data, ci, err
+	}
+
 	if cap(r.packetBuf) < ci.CaptureLength {
-		snaplen := int(r.snaplen)
-		if snaplen < ci.CaptureLength {
-			snaplen = ci.CaptureLength
-		}
-		r.packetBuf = make([]byte, snaplen)
+		r.packetBuf = make([]byte, bufferSize(int(r.snaplen), ci.CaptureLength))
 	}
 	data = r.packetBuf[:ci.CaptureLength]
 	_, err = io.ReadFull(r.r, data)
@@ -205,14 +219,14 @@ func (r *Reader) Snaplen() uint32 {
 // and uses it (https://github.com/the-tcpdump-group/tcpdump/blob/66384fa15b04b47ad08c063d4728df3b9c1c0677/print.c#L343-L358).
 //
 // For further reading:
-//  - https://github.com/the-tcpdump-group/tcpdump/issues/389
-//  - https://bugs.wireshark.org/bugzilla/show_bug.cgi?id=8808
-//  - https://www.wireshark.org/lists/wireshark-dev/201307/msg00061.html
-//  - https://github.com/wireshark/wireshark/blob/bfd51199e707c1d5c28732be34b44a9ee8a91cd8/wiretap/pcap-common.c#L723-L742
-//    - https://github.com/wireshark/wireshark/blob/f07fb6cdfc0904905627707b88450054e921f092/wiretap/libpcap.c#L592-L598
-//    - https://github.com/wireshark/wireshark/blob/f07fb6cdfc0904905627707b88450054e921f092/wiretap/libpcap.c#L714-L727
-//  - https://github.com/the-tcpdump-group/tcpdump/commit/d033c1bc381c76d13e4aface97a4f4ec8c3beca2
-//  - https://github.com/the-tcpdump-group/tcpdump/blob/88e87cb2cb74c5f939792171379acd9e0efd8b9a/netdissect.h#L263-L290
+//   - https://github.com/the-tcpdump-group/tcpdump/issues/389
+//   - https://bugs.wireshark.org/bugzilla/show_bug.cgi?id=8808
+//   - https://www.wireshark.org/lists/wireshark-dev/201307/msg00061.html
+//   - https://github.com/wireshark/wireshark/blob/bfd51199e707c1d5c28732be34b44a9ee8a91cd8/wiretap/pcap-common.c#L723-L742
+//   - https://github.com/wireshark/wireshark/blob/f07fb6cdfc0904905627707b88450054e921f092/wiretap/libpcap.c#L592-L598
+//   - https://github.com/wireshark/wireshark/blob/f07fb6cdfc0904905627707b88450054e921f092/wiretap/libpcap.c#L714-L727
+//   - https://github.com/the-tcpdump-group/tcpdump/commit/d033c1bc381c76d13e4aface97a4f4ec8c3beca2
+//   - https://github.com/the-tcpdump-group/tcpdump/blob/88e87cb2cb74c5f939792171379acd9e0efd8b9a/netdissect.h#L263-L290
 func (r *Reader) SetSnaplen(newSnaplen uint32) {
 	r.snaplen = newSnaplen
 }
@@ -224,7 +238,7 @@ func (r *Reader) String() string {
 
 // Resolution returns the timestamp resolution of acquired timestamps before scaling to NanosecondTimestampResolution.
 func (r *Reader) Resolution() gopacket.TimestampResolution {
-	if r.nanoSecsFactor == 1 {
+	if r.nanoSecsFactor == 1000 {
 		return gopacket.TimestampResolutionMicrosecond
 	}
 	return gopacket.TimestampResolutionNanosecond

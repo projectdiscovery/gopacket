@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/projectdiscovery/gopacket"
@@ -52,6 +53,10 @@ const (
 	// is not well known. This option MUST be silently ignored for other
 	// Neighbor Discovery messages.
 	ICMPv6OptMTU
+
+	// ICMPv6OptRecursiveDNSServer is used in Router Advertisement messages to
+	// advertise recursive DNS servers.
+	ICMPv6OptRecursiveDNSServer = 25
 )
 
 // ICMPv6Echo represents the structure of a ping.
@@ -124,6 +129,8 @@ func (i ICMPv6Opt) String() string {
 		return "RedirectedHeader"
 	case ICMPv6OptMTU:
 		return "MTU"
+	case ICMPv6OptRecursiveDNSServer:
+		return "RecursiveDNSServer"
 	default:
 		return fmt.Sprintf("Unknown(%d)", i)
 	}
@@ -152,6 +159,7 @@ func (i *ICMPv6Echo) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) er
 	}
 	i.Identifier = binary.BigEndian.Uint16(data[0:2])
 	i.SeqNumber = binary.BigEndian.Uint16(data[2:4])
+	i.BaseLayer = BaseLayer{data[:4], data[4:]}
 
 	return nil
 }
@@ -187,6 +195,8 @@ func (i *ICMPv6RouterSolicitation) DecodeFromBytes(data []byte, df gopacket.Deco
 		df.SetTruncated()
 		return errors.New("ICMP layer less then 4 bytes for ICMPv6 router solicitation")
 	}
+
+	i.BaseLayer = BaseLayer{data, nil} // assume no payload
 
 	// truncate old options
 	i.Options = i.Options[:0]
@@ -488,7 +498,17 @@ func (i ICMPv6Option) String() string {
 				i.Type,
 				binary.BigEndian.Uint32(i.Data[2:]))
 		}
-
+	case ICMPv6OptRecursiveDNSServer:
+		lifetime := time.Duration(binary.BigEndian.Uint32(i.Data[2:6])) * time.Second
+		num := (len(i.Data) - 6) / 16
+		ips := make([]string, num)
+		for j := 0; j < num; j++ {
+			ips[j] = net.IP(i.Data[6+j*16 : 6+(j+1)*16]).String()
+		}
+		return fmt.Sprintf("ICMPv6Option(%s:%v:%v)",
+			i.Type,
+			lifetime,
+			strings.Join(ips, ":"))
 	}
 	return fmt.Sprintf("ICMPv6Option(%s:%s)", i.Type, hd)
 }

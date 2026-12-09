@@ -8,8 +8,9 @@
 package layers
 
 import (
-	"github.com/projectdiscovery/gopacket"
 	"testing"
+
+	"github.com/projectdiscovery/gopacket"
 )
 
 var icmp6NeighborAnnouncementData = []byte{

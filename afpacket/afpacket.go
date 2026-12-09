@@ -29,6 +29,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/endian"
 )
 
 var pageSize = unix.Getpagesize()
@@ -56,8 +57,28 @@ type Stats struct {
 	Polls int64
 }
 
+type TpacketReqv2 struct {
+	blockSize uint32
+	blockNr   uint32
+	frameSize uint32
+	frameNr   uint32
+}
+
+type TpacketReqv3 struct {
+	blockSize      uint32
+	blockNr        uint32
+	frameSize      uint32
+	frameNr        uint32
+	retireBlkTov   uint32
+	sizeOfPriv     uint32
+	featureReqWord uint32
+}
+
 // SocketStats is a struct where socket stats are stored
-type SocketStats tpacketStats
+type SocketStats struct {
+	packets uint32
+	drops   uint32
+}
 
 // Packets returns the number of packets seen by this socket.
 func (s *SocketStats) Packets() uint {
@@ -70,7 +91,11 @@ func (s *SocketStats) Drops() uint {
 }
 
 // SocketStatsV3 is a struct where socket stats for TPacketV3 are stored
-type SocketStatsV3 tpacketStatsV3
+type SocketStatsV3 struct {
+	packets      uint32
+	drops        uint32
+	freezeQCount uint32
+}
 
 // Packets returns the number of packets seen by this socket.
 func (s *SocketStatsV3) Packets() uint {
@@ -84,11 +109,13 @@ func (s *SocketStatsV3) Drops() uint {
 
 // QueueFreezes returns the number of queue freezes on this socket.
 func (s *SocketStatsV3) QueueFreezes() uint {
-	return uint(s.freezeQCnt)
+	return uint(s.freezeQCount)
 }
 
 // TPacket implements packet receiving for Linux AF_PACKET versions 1, 2, and 3.
 type TPacket struct {
+	// ifIndex is the interface index the socket is bound to.
+	ifIndex int
 	// stats is simple statistics on TPacket's run. This MUST be the first entry to ensure alignment for sync.atomic
 	stats Stats
 	// fd is the C file descriptor.
@@ -135,8 +162,9 @@ func (h *TPacket) bindToInterface(ifaceName string) error {
 		}
 		ifIndex = iface.Index
 	}
+	h.ifIndex = ifIndex
 	s := &unix.SockaddrLinklayer{
-		Protocol: htons(uint16(unix.ETH_P_ALL)),
+		Protocol: endian.Htons(h.opts.protocol),
 		Ifindex:  ifIndex,
 	}
 	return unix.Bind(h.fd, s)
@@ -165,26 +193,34 @@ func (h *TPacket) setRequestedTPacketVersion() error {
 	return nil
 }
 
+// setVNetHdrSize tries to enable virtio_net_hdr support for the socket and sets the used size.
+func (h *TPacket) setVNetHdrSize(size int) error {
+	if err := unix.SetsockoptInt(h.fd, unix.SOL_PACKET, unix.PACKET_VNET_HDR_SZ, size); err != nil {
+		return fmt.Errorf("setsockopt packet_vnet_hdr_sz: %v", err)
+	}
+	return nil
+}
+
 // setUpRing sets up the shared-memory ring buffer between the user process and the kernel.
 func (h *TPacket) setUpRing() (err error) {
 	totalSize := int(h.opts.framesPerBlock * h.opts.numBlocks * h.opts.frameSize)
 	switch h.tpVersion {
 	case TPacketVersion1, TPacketVersion2:
-		var tp tpacketReq
-		tp.Block_size = uint32(h.opts.blockSize)
-		tp.Block_nr = uint32(h.opts.numBlocks)
-		tp.Frame_size = uint32(h.opts.frameSize)
-		tp.Frame_nr = uint32(h.opts.framesPerBlock * h.opts.numBlocks)
+		var tp TpacketReqv2
+		tp.blockSize = uint32(h.opts.blockSize)
+		tp.blockNr = uint32(h.opts.numBlocks)
+		tp.frameSize = uint32(h.opts.frameSize)
+		tp.frameNr = uint32(h.opts.framesPerBlock * h.opts.numBlocks)
 		if err := setsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_RX_RING, unsafe.Pointer(&tp), unsafe.Sizeof(tp)); err != nil {
 			return fmt.Errorf("setsockopt packet_rx_ring: %v", err)
 		}
 	case TPacketVersion3:
-		var tp tpacketReq3
-		tp.Block_size = uint32(h.opts.blockSize)
-		tp.Block_nr = uint32(h.opts.numBlocks)
-		tp.Frame_size = uint32(h.opts.frameSize)
-		tp.Frame_nr = uint32(h.opts.framesPerBlock * h.opts.numBlocks)
-		tp.Retire_blk_tov = uint32(h.opts.blockTimeout / time.Millisecond)
+		var tp TpacketReqv3
+		tp.blockSize = uint32(h.opts.blockSize)
+		tp.blockNr = uint32(h.opts.numBlocks)
+		tp.frameSize = uint32(h.opts.frameSize)
+		tp.frameNr = uint32(h.opts.framesPerBlock * h.opts.numBlocks)
+		tp.retireBlkTov = uint32(h.opts.blockTimeout / time.Millisecond)
 		if err := setsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_RX_RING, unsafe.Pointer(&tp), unsafe.Sizeof(tp)); err != nil {
 			return fmt.Errorf("setsockopt packet_rx_ring v3: %v", err)
 		}
@@ -193,6 +229,7 @@ func (h *TPacket) setUpRing() (err error) {
 	}
 	h.ring, err = unix.Mmap(h.fd, 0, totalSize, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
 	if err != nil {
+		fmt.Println("here")
 		return err
 	}
 	if h.ring == nil {
@@ -226,7 +263,7 @@ func NewTPacket(opts ...interface{}) (h *TPacket, err error) {
 	if h.opts, err = parseOptions(opts...); err != nil {
 		return nil, err
 	}
-	fd, err := unix.Socket(unix.AF_PACKET, int(h.opts.socktype), int(htons(unix.ETH_P_ALL)))
+	fd, err := unix.Socket(unix.AF_PACKET, int(h.opts.socktype), int(endian.Htons(h.opts.protocol)))
 	if err != nil {
 		return nil, err
 	}
@@ -236,6 +273,11 @@ func NewTPacket(opts ...interface{}) (h *TPacket, err error) {
 	}
 	if err = h.setRequestedTPacketVersion(); err != nil {
 		goto errlbl
+	}
+	if h.opts.vnetHdrSize > 0 {
+		if err = h.setVNetHdrSize(h.opts.vnetHdrSize); err != nil {
+			goto errlbl
+		}
 	}
 	if err = h.setUpRing(); err != nil {
 		goto errlbl
@@ -253,6 +295,9 @@ errlbl:
 
 // SetBPF attaches a BPF filter to the underlying socket
 func (h *TPacket) SetBPF(filter []bpf.RawInstruction) error {
+	if len(filter) == 0 {
+		return unix.SetsockoptInt(h.fd, unix.SOL_SOCKET, unix.SO_DETACH_FILTER, 0)
+	}
 	var p unix.SockFprog
 	if len(filter) > int(^uint16(0)) {
 		return errors.New("filter too large")
@@ -263,7 +308,7 @@ func (h *TPacket) SetBPF(filter []bpf.RawInstruction) error {
 	return setsockopt(h.fd, unix.SOL_SOCKET, unix.SO_ATTACH_FILTER, unsafe.Pointer(&p), unix.SizeofSockFprog)
 }
 
-// attach ebpf filter to af-packet
+// SetEBPF attaches ebpf filter to af-packet
 func (h *TPacket) SetEBPF(progFd int32) error {
 	return setsockopt(h.fd, unix.SOL_SOCKET, unix.SO_ATTACH_BPF, unsafe.Pointer(&progFd), 4)
 }
@@ -282,10 +327,11 @@ func (h *TPacket) releaseCurrentPacket() error {
 // to old bytes when using ZeroCopyReadPacketData... if you need to keep data past
 // the next time you call ZeroCopyReadPacketData, use ReadPacketData, which copies
 // the bytes into a new buffer for you.
-//  tp, _ := NewTPacket(...)
-//  data1, _, _ := tp.ZeroCopyReadPacketData()
-//  // do everything you want with data1 here, copying bytes out of it if you'd like to keep them around.
-//  data2, _, _ := tp.ZeroCopyReadPacketData()  // invalidates bytes in data1
+//
+//	tp, _ := NewTPacket(...)
+//	data1, _, _ := tp.ZeroCopyReadPacketData()
+//	// do everything you want with data1 here, copying bytes out of it if you'd like to keep them around.
+//	data2, _, _ := tp.ZeroCopyReadPacketData()  // invalidates bytes in data1
 func (h *TPacket) ZeroCopyReadPacketData() (data []byte, ci gopacket.CaptureInfo, err error) {
 	h.mu.Lock()
 retry:
@@ -299,8 +345,10 @@ retry:
 			h.mu.Unlock()
 			return
 		}
-		// We received an empty block
+		// We received an empty block, or a block whose first packet is empty.
+		// Let next() tell them apart, so the latter isn't released unread.
 		if h.current.getLength() == 0 {
+			h.headerNextNeeded = true
 			goto retry
 		}
 	}
@@ -308,6 +356,13 @@ retry:
 	ci.Timestamp = h.current.getTime()
 	ci.CaptureLength = len(data)
 	ci.Length = h.current.getLength()
+
+	// getData put back the VLAN tag the kernel stripped. tp_len does not
+	// count it, so the packet on the wire was longer by the same amount.
+	if inserted := len(data) - h.current.getSnaplen(); inserted > 0 {
+		ci.Length += inserted
+	}
+
 	ci.InterfaceIndex = h.current.getIfaceIndex()
 	vlan := h.current.getVLAN()
 	if vlan >= 0 {
@@ -331,9 +386,8 @@ func (h *TPacket) Stats() (Stats, error) {
 // InitSocketStats clears socket counters and return empty stats.
 func (h *TPacket) InitSocketStats() error {
 	if h.tpVersion == TPacketVersion3 {
-		socklen := unsafe.Sizeof(h.socketStatsV3)
-		slt := uint32(socklen)
 		var ssv3 SocketStatsV3
+		slt := uint32(unsafe.Sizeof(ssv3))
 
 		err := getsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_STATISTICS, unsafe.Pointer(&ssv3), uintptr(unsafe.Pointer(&slt)))
 		if err != nil {
@@ -341,9 +395,8 @@ func (h *TPacket) InitSocketStats() error {
 		}
 		h.socketStatsV3 = SocketStatsV3{}
 	} else {
-		socklen := unsafe.Sizeof(h.socketStats)
-		slt := uint32(socklen)
 		var ss SocketStats
+		slt := uint32(unsafe.Sizeof(ss))
 
 		err := getsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_STATISTICS, unsafe.Pointer(&ss), uintptr(unsafe.Pointer(&slt)))
 		if err != nil {
@@ -360,9 +413,8 @@ func (h *TPacket) SocketStats() (SocketStats, SocketStatsV3, error) {
 	defer h.statsMu.Unlock()
 	// We need to save the counters since asking for the stats will clear them
 	if h.tpVersion == TPacketVersion3 {
-		socklen := unsafe.Sizeof(h.socketStatsV3)
-		slt := uint32(socklen)
 		var ssv3 SocketStatsV3
+		slt := uint32(unsafe.Sizeof(ssv3))
 
 		err := getsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_STATISTICS, unsafe.Pointer(&ssv3), uintptr(unsafe.Pointer(&slt)))
 		if err != nil {
@@ -371,12 +423,11 @@ func (h *TPacket) SocketStats() (SocketStats, SocketStatsV3, error) {
 
 		h.socketStatsV3.packets += ssv3.packets
 		h.socketStatsV3.drops += ssv3.drops
-		h.socketStatsV3.freezeQCnt += ssv3.freezeQCnt
+		h.socketStatsV3.freezeQCount += ssv3.freezeQCount
 		return h.socketStats, h.socketStatsV3, nil
 	}
-	socklen := unsafe.Sizeof(h.socketStats)
-	slt := uint32(socklen)
 	var ss SocketStats
+	slt := uint32(unsafe.Sizeof(ss))
 
 	err := getsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_STATISTICS, unsafe.Pointer(&ss), uintptr(unsafe.Pointer(&slt)))
 	if err != nil {
@@ -500,9 +551,25 @@ const (
 func (h *TPacket) SetFanout(t FanoutType, id uint16) error {
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	arg := int32(t) << 16
-	arg |= int32(id)
+	arg := int(t) << 16
+	arg |= int(id)
 	return setsockopt(h.fd, unix.SOL_PACKET, unix.PACKET_FANOUT, unsafe.Pointer(&arg), unsafe.Sizeof(arg))
+}
+
+// SetPromiscuous sets promiscuous mode to the required value. If it is enabled,
+// traffic not destined for the interface will also be captured.
+func (h *TPacket) SetPromiscuous(b bool) error {
+	mreq := unix.PacketMreq{
+		Ifindex: int32(h.ifIndex),
+		Type:    unix.PACKET_MR_PROMISC,
+	}
+
+	opt := unix.PACKET_ADD_MEMBERSHIP
+	if !b {
+		opt = unix.PACKET_DROP_MEMBERSHIP
+	}
+
+	return unix.SetsockoptPacketMreq(h.fd, unix.SOL_PACKET, opt, &mreq)
 }
 
 // WritePacketData transmits a raw packet.

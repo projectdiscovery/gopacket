@@ -91,6 +91,7 @@ var (
 	pcapOpenLivePtr,
 	pcapOpenOfflinePtr,
 	pcapClosePtr,
+	pcapBreakloopPtr,
 	pcapGeterrPtr,
 	pcapStatsPtr,
 	pcapCompilePtr,
@@ -183,6 +184,7 @@ func LoadWinPCAP() error {
 	pcapOpenLivePtr = mustLoad("pcap_open_live")
 	pcapOpenOfflinePtr = mustLoad("pcap_open_offline")
 	pcapClosePtr = mustLoad("pcap_close")
+	pcapBreakloopPtr = mightLoad("pcap_breakloop")
 	pcapGeterrPtr = mustLoad("pcap_geterr")
 	pcapStatsPtr = mustLoad("pcap_stats")
 	pcapCompilePtr = mustLoad("pcap_compile")
@@ -331,6 +333,13 @@ func (p *Handle) pcapClose() {
 	p.cptr = 0
 }
 
+func (p *Handle) pcapBreakloop() {
+	if pcapBreakloopPtr == 0 {
+		return
+	}
+	_, _, _ = syscall.Syscall(pcapBreakloopPtr, 1, uintptr(p.cptr), 0, 0)
+}
+
 func (p *Handle) pcapGeterr() error {
 	ret, _, _ := syscall.Syscall(pcapGeterrPtr, 1, uintptr(p.cptr), 0, 0)
 	return errors.New(bytePtrToString(ret))
@@ -425,7 +434,7 @@ func (b *BPF) pcapOfflineFilter(ci gopacket.CaptureInfo, data []byte) bool {
 	hdr.Ts.Usec = int32(ci.Timestamp.Nanosecond() / 1000)
 	hdr.Caplen = uint32(len(data)) // Trust actual length over ci.Length.
 	hdr.Len = uint32(ci.Length)
-	e, _, _ := syscall.Syscall(pcapOfflineFilterPtr, 3, uintptr(unsafe.Pointer(&b.bpf.bpf)), uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(&data[0])))
+	e, _, _ := syscall.Syscall(pcapOfflineFilterPtr, 3, uintptr(unsafe.Pointer(&b.bpf.bpf)), uintptr(unsafe.Pointer(&hdr)), uintptr(unsafe.Pointer(unsafe.SliceData(data))))
 	return e != 0
 }
 
@@ -635,7 +644,7 @@ func pcapFindAllDevs() (pcapDevices, error) {
 }
 
 func (p *Handle) pcapSendpacket(data []byte) error {
-	ret, _, _ := syscall.Syscall(pcapSendpacketPtr, 3, uintptr(p.cptr), uintptr(unsafe.Pointer(&data[0])), uintptr(len(data)))
+	ret, _, _ := syscall.Syscall(pcapSendpacketPtr, 3, uintptr(p.cptr), uintptr(unsafe.Pointer(unsafe.SliceData(data))), uintptr(len(data)))
 	if pcapCint(ret) < 0 {
 		return p.pcapGeterr()
 	}

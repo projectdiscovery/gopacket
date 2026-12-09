@@ -180,7 +180,6 @@ var compactSipHeadersCorrespondance = map[string]string{
 // -> The SIP Response code (if it's a response)
 // -> The SIP Status line (if it's a response)
 // You can easily know the type of the packet with the IsResponse boolean
-//
 type SIP struct {
 	BaseLayer
 
@@ -198,9 +197,10 @@ type SIP struct {
 	ResponseStatus string
 
 	// Private fields
-	cseq             int64
-	contentLength    int64
+	cseq             uint32
+	contentLength    int
 	lastHeaderParsed string
+	headerOrder      []string
 }
 
 // decodeSIP decodes the byte slice into a SIP type. It also
@@ -220,6 +220,7 @@ func decodeSIP(data []byte, p gopacket.PacketBuilder) error {
 func NewSIP() *SIP {
 	s := new(SIP)
 	s.Headers = make(map[string][]string)
+	s.contentLength = -1
 	return s
 }
 
@@ -245,16 +246,22 @@ func (s *SIP) NextLayerType() gopacket.LayerType {
 
 // DecodeFromBytes decodes the slice into the SIP struct.
 func (s *SIP) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+	// start from a clean layer: DecodingLayerParser reuses one per packet
+	*s = SIP{Headers: make(map[string][]string), contentLength: -1}
+
 	// Init some vars for parsing follow-up
 	var countLines int
 	var line []byte
 	var err error
 	var offset int
+	var eoh = false   // track End Of Headers
+	var header []byte // current header, continuation lines included
 
 	// Iterate on all lines of the SIP Headers
 	// and stop when we reach the SDP (aka when the new line
 	// is at index 0 of the remaining packet)
 	buffer := bytes.NewBuffer(data)
+	s.headerOrder = s.headerOrder[:0]
 
 	for {
 
@@ -277,6 +284,10 @@ func (s *SIP) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 
 		// Empty line, we hit Body
 		if len(line) == 0 {
+			if countLines == 0 {
+				return fmt.Errorf("invalid first SIP line, empty")
+			}
+			eoh = true
 			break
 		}
 
@@ -288,18 +299,66 @@ func (s *SIP) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 				return err
 			}
 
+		} else if len(header) > 0 && (line[0] == ' ' || line[0] == '\t') {
+			// RFC 3261 - 7.3.1 - a line break and the whitespace around it
+			// stand for a single SP. Unfold before parsing, so that CSeq and
+			// Content-Length are computed from the whole value.
+			header = append(bytes.TrimRight(header, " \t"), ' ')
+			header = append(header, bytes.TrimSpace(line)...)
+
 		} else {
-			err = s.ParseHeader(line)
+			// A new header starts, the previous one is complete
+			err = s.ParseHeader(header)
 			if err != nil {
 				return err
 			}
+			header = line
 		}
 
 		countLines++
 	}
-	s.BaseLayer = BaseLayer{Contents: data[:offset], Payload: data[offset:]}
+	err = s.ParseHeader(header)
+	if err != nil {
+		return err
+	}
+	if !eoh {
+		df.SetTruncated()
+	}
+	s.setBaseLayer(data, offset, df)
 
 	return nil
+}
+
+// setBaseLayer is used to set the base layer of the SIP packet.
+//
+// According to "RFC3261 - 20.14 - Content-Length" the Content-Length header is mandatory
+// for SIP packages transported over TCP. When transporting over UDP, the message
+// body length CAN be determined by the length of the UDP datagram.
+//
+// So by using the Content-Length header, if present we can mark the packet as truncated if we do not
+// have enough data. We are also able to limit the payload to the number bytes actually specified.
+// If the header is not present, we can assume that the data was transported over UDP we can then
+// use the length of the data as payload length.
+func (s *SIP) setBaseLayer(data []byte, offset int, df gopacket.DecodeFeedback) {
+	// The content-length header was not present in the packet, we use the rest of the packet as payload
+	if s.contentLength == -1 {
+		s.BaseLayer = BaseLayer{Contents: data[:offset], Payload: data[offset:]}
+	} else if s.contentLength == 0 {
+		// We have a zero Content-Length, no payload
+		s.BaseLayer = BaseLayer{Contents: data[:offset], Payload: []byte{}} // no payload
+	} else if len(data)-offset < s.contentLength {
+		// subtract rather than add: offset+contentLength wraps where int
+		// is 32 bits
+		// Not enough data to fulfill the Content-Length. We set the packet as truncated
+		// and return what we have. The receiver of the packet will be able to determine this
+		// by comparing the SIP.ContentLength with the length of the SIP.Payload.
+		df.SetTruncated()
+		s.BaseLayer = BaseLayer{Contents: data[:offset], Payload: data[offset:]}
+	} else {
+		// we have at least enough data, to fulfill the Content-Length. But we only add the number
+		// of bytes specified in the Content-Length header to the payload.
+		s.BaseLayer = BaseLayer{Contents: data[:offset], Payload: data[offset : offset+s.contentLength]}
+	}
 }
 
 // ParseFirstLine will compute the first line of a SIP packet.
@@ -307,10 +366,9 @@ func (s *SIP) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 //
 // Examples of first line of SIP Prococol :
 //
-// 	Request 	: INVITE bob@example.com SIP/2.0
-// 	Response 	: SIP/2.0 200 OK
-// 	Response	: SIP/2.0 501 Not Implemented
-//
+//	Request 	: INVITE bob@example.com SIP/2.0
+//	Response 	: SIP/2.0 200 OK
+//	Response	: SIP/2.0 501 Not Implemented
 func (s *SIP) ParseFirstLine(firstLine []byte) error {
 
 	var err error
@@ -324,7 +382,8 @@ func (s *SIP) ParseFirstLine(firstLine []byte) error {
 	}
 
 	// Determine the SIP packet type
-	if strings.HasPrefix(splits[0], "SIP") {
+	// RFC 3261 7.1: the SIP-Version string is case-insensitive
+	if strings.HasPrefix(strings.ToUpper(splits[0]), "SIP") {
 
 		// --> Response
 		s.IsResponse = true
@@ -372,13 +431,12 @@ func (s *SIP) ParseFirstLine(firstLine []byte) error {
 //
 // Examples of header :
 //
-//  CSeq: 1 REGISTER
-//  Via: SIP/2.0/UDP there.com:5060
-//  Authorization:Digest username="UserB",
-//	  realm="MCI WorldCom SIP",
-//    nonce="1cec4341ae6cbe5a359ea9c8e88df84f", opaque="",
-//    uri="sip:ss2.wcom.com", response="71ba27c64bd01de719686aa4590d5824"
-//
+//	 CSeq: 1 REGISTER
+//	 Via: SIP/2.0/UDP there.com:5060
+//	 Authorization:Digest username="UserB",
+//		  realm="MCI WorldCom SIP",
+//	   nonce="1cec4341ae6cbe5a359ea9c8e88df84f", opaque="",
+//	   uri="sip:ss2.wcom.com", response="71ba27c64bd01de719686aa4590d5824"
 func (s *SIP) ParseHeader(header []byte) (err error) {
 
 	// Ignore empty headers
@@ -391,6 +449,13 @@ func (s *SIP) ParseHeader(header []byte) (err error) {
 	// multiline headers must begin by SP or TAB
 	if header[0] == '\t' || header[0] == ' ' {
 
+		// A continuation line is only meaningful if a header has already been
+		// parsed. Without this check lastHeaderParsed is still "", the map
+		// lookup yields a nil slice, and the index below evaluates to [-1].
+		if len(s.Headers[s.lastHeaderParsed]) == 0 {
+			return fmt.Errorf("SIP header continuation line with no preceding header")
+		}
+
 		header = bytes.TrimSpace(header)
 		s.Headers[s.lastHeaderParsed][len(s.Headers[s.lastHeaderParsed])-1] += fmt.Sprintf(" %s", string(header))
 		return
@@ -400,12 +465,14 @@ func (s *SIP) ParseHeader(header []byte) (err error) {
 	index := bytes.Index(header, []byte(":"))
 	if index >= 0 {
 
-		headerName := strings.ToLower(string(bytes.Trim(header[:index], " ")))
-		headerValue := string(bytes.Trim(header[index+1:], " "))
+		// RFC 3261 - 25.1 - HCOLON allows SP and HTAB on both sides of the colon
+		headerName := strings.ToLower(string(bytes.Trim(header[:index], " \t")))
+		headerValue := string(bytes.Trim(header[index+1:], " \t"))
 
 		// Add header to object
 		s.Headers[headerName] = append(s.Headers[headerName], headerValue)
 		s.lastHeaderParsed = headerName
+		s.headerOrder = append(s.headerOrder, headerName)
 
 		// Compute specific headers
 		err = s.ParseSpecificHeaders(headerName, headerValue)
@@ -423,19 +490,17 @@ func (s *SIP) ParseSpecificHeaders(headerName string, headerValue string) (err e
 
 	switch headerName {
 	case "cseq":
-
 		// CSeq header value is formatted like that :
 		// CSeq: 123 INVITE
 		// We split the value to parse Cseq integer value, and method
-		splits := strings.Split(headerValue, " ")
+		// (separated by LWS: any number of SP or HTAB)
+		splits := strings.Fields(headerValue)
 		if len(splits) > 1 {
-
-			// Parse Cseq
-			s.cseq, err = strconv.ParseInt(splits[0], 10, 64)
+			// parse CSEQ
+			s.cseq, err = parseUint32(splits[0])
 			if err != nil {
-				return err
+				return fmt.Errorf("invalid CSEQ value: %w", err)
 			}
-
 			// Validate method
 			if s.IsResponse {
 				s.Method, err = GetSIPMethod(splits[1])
@@ -445,16 +510,37 @@ func (s *SIP) ParseSpecificHeaders(headerName string, headerValue string) (err e
 			}
 		}
 
-	case "content-length":
-
-		// Parse Content-Length
-		s.contentLength, err = strconv.ParseInt(headerValue, 10, 64)
+	case "content-length", "l":
+		// Parse Content-Length, "l" being its compact form
+		s.contentLength, err = parsePositiveInt32(headerValue)
 		if err != nil {
-			return err
+			return fmt.Errorf("invalid Content-Length: %w", err)
 		}
 	}
 
 	return nil
+}
+
+// parsePositiveInt32 will parse the string as an int, but will return error if
+// value is < 0 or above the max positive value of an int32
+func parsePositiveInt32(s string) (int, error) {
+	i, err := strconv.ParseInt(s, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	if i < 0 {
+		return 0, fmt.Errorf("%d out of range", i)
+	}
+	return int(i), nil
+}
+
+// parseUint32 parse string value to uint32, return error if not successful
+func parseUint32(s string) (uint32, error) {
+	i, err := strconv.ParseUint(s, 10, 32)
+	if err != nil {
+		return 0, err
+	}
+	return uint32(i), nil
 }
 
 // GetAllHeaders will return the full headers of the
@@ -464,17 +550,30 @@ func (s *SIP) GetAllHeaders() map[string][]string {
 }
 
 // GetHeader will return all the headers with
-// the specified name.
+// the specified name, whether they use its long or its compact form.
 func (s *SIP) GetHeader(headerName string) []string {
 	headerName = strings.ToLower(headerName)
 	h := make([]string, 0)
-	if _, ok := s.Headers[headerName]; ok {
-		return s.Headers[headerName]
+	long := s.Headers[headerName]
+	compactHeader, ok := compactSipHeadersCorrespondance[headerName]
+	if !ok {
+		return append(h, long...)
 	}
-	compactHeader := compactSipHeadersCorrespondance[headerName]
-	if _, ok := s.Headers[compactHeader]; ok {
-		return s.Headers[compactHeader]
+	compact := s.Headers[compactHeader]
+
+	// RFC 3261 - 7.3.3 - Compact Form allows a message to use both forms
+	// of a header name, so merge them in the order they had in the message
+	for _, name := range s.headerOrder {
+		if name == headerName && len(long) > 0 {
+			h, long = append(h, long[0]), long[1:]
+		} else if name == compactHeader && len(compact) > 0 {
+			h, compact = append(h, compact[0]), compact[1:]
+		}
 	}
+
+	// Headers which did not go through ParseHeader have no known order
+	h = append(h, long...)
+	h = append(h, compact...)
 	return h
 }
 
@@ -532,11 +631,15 @@ func (s *SIP) GetUserAgent() string {
 // GetContentLength will return the parsed integer
 // Content-Length header of the current SIP packet
 func (s *SIP) GetContentLength() int64 {
-	return s.contentLength
+	// to keep compatibility with previous versions, we return 0 if contentLength is not set by header
+	if s.contentLength == -1 {
+		return 0
+	}
+	return int64(s.contentLength)
 }
 
 // GetCSeq will return the parsed integer CSeq header
 // header of the current SIP packet
 func (s *SIP) GetCSeq() int64 {
-	return s.cseq
+	return int64(s.cseq)
 }

@@ -8,6 +8,7 @@ package gopacket
 
 import (
 	"bytes"
+	"context"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -17,8 +18,21 @@ import (
 	"reflect"
 	"runtime/debug"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
+)
+
+const maximumMTU = 1500
+
+var (
+	ErrNoLayersAdded = errors.New("NextDecoder called, but no layers added yet")
+	poolPackedPool   = &sync.Pool{
+		New: func() interface{} {
+			b := make([]byte, maximumMTU)
+			return &b
+		},
+	}
 )
 
 // CaptureInfo provides standardized information about a packet captured off
@@ -97,6 +111,17 @@ type Packet interface {
 	Data() []byte
 	// Metadata returns packet metadata associated with this packet.
 	Metadata() *PacketMetadata
+
+	//// Functions for verifying specific aspects of the packet:
+	//// ------------------------------------------------------------------
+	// VerifyChecksums verifies the checksums of all layers in this packet,
+	// that have one, and returns all found checksum mismatches.
+	VerifyChecksums() (error, []ChecksumMismatch)
+}
+
+type PooledPacket interface {
+	Packet
+	Dispose()
 }
 
 // packet contains all the information we need to fulfill the Packet interface,
@@ -182,6 +207,48 @@ func (p *packet) DecodeOptions() *DecodeOptions {
 	return &p.decodeOptions
 }
 
+// maxChecksumPasses bounds the bytes the checksums of one packet cover to
+// this many times the size of its largest layer with a checksum. Layers
+// whose checksum covers their payload (GRE, UDP/VXLAN) can be nested as
+// deep as the packet is long, which makes the verification quadratic; 32
+// passes leave room for sixteen levels of IPv4/GRE tunnels.
+const maxChecksumPasses = 32
+
+func (p *packet) VerifyChecksums() (error, []ChecksumMismatch) {
+	mismatches := make([]ChecksumMismatch, 0)
+	covered, largest := 0, 0
+	for i, l := range p.layers {
+		if lwc, ok := l.(LayerWithChecksum); ok {
+			// The bound is taken from the layers, not len(p.data): a
+			// PacketBuilder can be given layers decoded from a larger buffer.
+			size := len(l.LayerContents()) + len(l.LayerPayload())
+			covered += size
+			largest = max(largest, size)
+			if covered > maxChecksumPasses*largest {
+				return fmt.Errorf("couldn't verify checksum for layer %d (%s): too many nested layers with checksums",
+					i+1, l.LayerType()), nil
+			}
+
+			// Verify checksum for that layer
+			err, res := lwc.VerifyChecksum()
+			if err != nil {
+				return fmt.Errorf("couldn't verify checksum for layer %d (%s): %w",
+					i+1, l.LayerType(), err), nil
+			}
+
+			if !res.Valid {
+				mismatches = append(mismatches, ChecksumMismatch{
+					ChecksumVerificationResult: res,
+					Layer:                      l,
+					LayerIndex:                 i,
+				})
+			}
+		}
+	}
+
+	return nil, mismatches
+}
+
 func (p *packet) addFinalDecodeError(err error, stack []byte) {
 	fail := &DecodeFailure{err: err, stack: stack}
 	if p.last == nil {
@@ -201,13 +268,23 @@ func (p *packet) recoverDecodeError() {
 	}
 }
 
+type pooledPacket struct {
+	Packet
+	origData *[]byte
+}
+
+func (p pooledPacket) Dispose() {
+	poolPackedPool.Put(p.origData)
+}
+
 // LayerString outputs an individual layer as a string.  The layer is output
 // in a single line, with no trailing newline.  This function is specifically
 // designed to do the right thing for most layers... it follows the following
 // rules:
-//  * If the Layer has a String function, just output that.
-//  * Otherwise, output all exported fields in the layer, recursing into
-//    exported slices and structs.
+//   - If the Layer has a String function, just output that.
+//   - Otherwise, output all exported fields in the layer, recursing into
+//     exported slices and structs.
+//
 // NOTE:  This is NOT THE SAME AS fmt's "%#v".  %#v will output both exported
 // and unexported fields... many times packet layers contain unexported stuff
 // that would just mess up the output of the layer, see for example the
@@ -247,16 +324,23 @@ func LayerDump(l Layer) string {
 // LayerString for more details.
 //
 // Params:
-//   i - value to write out
-//   anonymous:  if we're currently recursing an anonymous member of a struct
-//   writeSpace:  if we've already written a value in a struct, and need to
-//     write a space before writing more.  This happens when we write various
-//     anonymous values, and need to keep writing more.
+//
+//	i - value to write out
+//	anonymous:  if we're currently recursing an anonymous member of a struct
+//	writeSpace:  if we've already written a value in a struct, and need to
+//	  write a space before writing more.  This happens when we write various
+//	  anonymous values, and need to keep writing more.
 func layerString(v reflect.Value, anonymous bool, writeSpace bool) string {
 	// Let String() functions take precedence.
 	if v.CanInterface() {
-		if s, ok := v.Interface().(fmt.Stringer); ok {
-			return s.String()
+		if v.CanAddr() && v.Addr().CanInterface() {
+			if s, ok := v.Addr().Interface().(fmt.Stringer); ok {
+				return s.String()
+			}
+		} else {
+			if s, ok := v.Interface().(fmt.Stringer); ok {
+				return s.String()
+			}
 		}
 	}
 	// Reflect, and spit out all the exported fields as key=value.
@@ -430,23 +514,38 @@ func (p *packet) packetDump() string {
 // eagerPacket implements Packet and PacketBuilder.
 type eagerPacket struct {
 	packet
+	// depth is how many NextDecoder calls are running, one per layer.
+	depth int
 }
 
+// maxEagerDecodeDepth bounds how deep NextDecoder nests. Each layer costs
+// stack frames, and the packet bytes decide how many layers there are: a
+// record stacking millions of 4 byte 802.1Q tags would overflow the goroutine
+// stack, which recover() can't catch. No real packet comes near this.
+const maxEagerDecodeDepth = 4096
+
 var errNilDecoder = errors.New("NextDecoder passed nil decoder, probably an unsupported decode type")
+var errDecodeTooDeep = errors.New("packet nests too many layers to decode")
 
 func (p *eagerPacket) NextDecoder(next Decoder) error {
 	if next == nil {
 		return errNilDecoder
 	}
 	if p.last == nil {
-		return errors.New("NextDecoder called, but no layers added yet")
+		return ErrNoLayersAdded
 	}
 	d := p.last.LayerPayload()
 	if len(d) == 0 {
 		return nil
 	}
+	if p.depth >= maxEagerDecodeDepth {
+		return errDecodeTooDeep
+	}
 	// Since we're eager, immediately call the next decoder.
-	return next.Decode(d, p)
+	p.depth++
+	err := next.Decode(d, p)
+	p.depth--
+	return err
 }
 func (p *eagerPacket) initialDecode(dec Decoder) {
 	defer p.recoverDecodeError()
@@ -604,6 +703,13 @@ func (p *lazyPacket) LayerClass(lc LayerClass) Layer {
 func (p *lazyPacket) String() string { p.Layers(); return p.packetString() }
 func (p *lazyPacket) Dump() string   { p.Layers(); return p.packetDump() }
 
+// VerifyChecksums decodes the remaining layers first, so every layer with a
+// checksum is covered and not just the ones an earlier accessor decoded.
+func (p *lazyPacket) VerifyChecksums() (error, []ChecksumMismatch) {
+	p.Layers()
+	return p.packet.VerifyChecksums()
+}
+
 // DecodeOptions tells gopacket how to decode a packet.
 type DecodeOptions struct {
 	// Lazy decoding decodes the minimum number of layers needed to return data
@@ -617,6 +723,11 @@ type DecodeOptions struct {
 	// there's any chance that those bytes WILL be changed, this will invalidate
 	// your packets.
 	NoCopy bool
+	// Pool decoding only applies if NoCopy is false.
+	// Instead of always allocating new memory it takes the memory from a pool.
+	// NewPacket then will return a PooledPacket instead of a Packet.
+	// As soon as you're done with the PooledPacket you should call PooledPacket.Dispose() to return it to the pool.
+	Pool bool
 	// SkipDecodeRecovery skips over panic recovery during packet decoding.
 	// Normally, when packets decode, if a panic occurs, that panic is captured
 	// by a recover(), and a DecodeFailure layer is added to the packet detailing
@@ -651,18 +762,35 @@ var DecodeStreamsAsDatagrams = DecodeOptions{DecodeStreamsAsDatagrams: true}
 // NewPacket creates a new Packet object from a set of bytes.  The
 // firstLayerDecoder tells it how to interpret the first layer from the bytes,
 // future layers will be generated from that first layer automatically.
-func NewPacket(data []byte, firstLayerDecoder Decoder, options DecodeOptions) Packet {
+func NewPacket(data []byte, firstLayerDecoder Decoder, options DecodeOptions) (p Packet) {
 	if !options.NoCopy {
-		dataCopy := make([]byte, len(data))
-		copy(dataCopy, data)
-		data = dataCopy
+		var (
+			poolMemory *[]byte
+			dataCopy   []byte
+		)
+		if options.Pool && len(data) <= maximumMTU {
+			poolMemory = poolPackedPool.Get().(*[]byte)
+			// cap at the packet length so a decoder that reslices past the
+			// end panics like it does on a fresh buffer, instead of reading
+			// what the previous packet left in the pool
+			dataCopy = (*poolMemory)[:len(data):len(data)]
+			copy(dataCopy, data)
+			data = dataCopy
+			defer func() {
+				p = &pooledPacket{Packet: p, origData: poolMemory}
+			}()
+		} else {
+			dataCopy = make([]byte, len(data))
+			copy(dataCopy, data)
+			data = dataCopy
+		}
 	}
 	if options.Lazy {
-		p := &lazyPacket{
+		lp := &lazyPacket{
 			packet: packet{data: data, decodeOptions: options},
 			next:   firstLayerDecoder,
 		}
-		p.layers = p.initialLayers[:0]
+		lp.layers = lp.initialLayers[:0]
 		// Crazy craziness:
 		// If the following return statemet is REMOVED, and Lazy is FALSE, then
 		// eager packet processing becomes 17% FASTER.  No, there is no logical
@@ -673,14 +801,14 @@ func NewPacket(data []byte, firstLayerDecoder Decoder, options DecodeOptions) Pa
 		// runtime.morestack/runtime.lessstack.  We'll hope the compiler gets better
 		// over time and we get this optimization for free.  Until then, we'll have
 		// to live with slower packet processing.
-		return p
+		return lp
 	}
-	p := &eagerPacket{
+	ep := &eagerPacket{
 		packet: packet{data: data, decodeOptions: options},
 	}
-	p.layers = p.initialLayers[:0]
-	p.initialDecode(firstLayerDecoder)
-	return p
+	ep.layers = ep.initialLayers[:0]
+	ep.initialDecode(firstLayerDecoder)
+	return ep
 }
 
 // PacketDataSource is an interface for some source of packet data.  Users may
@@ -714,7 +842,7 @@ type concat []PacketDataSource
 func (c *concat) ReadPacketData() (data []byte, ci CaptureInfo, err error) {
 	for len(*c) > 0 {
 		data, ci, err = (*c)[0].ReadPacketData()
-		if err == io.EOF {
+		if errors.Is(err, io.EOF) {
 			*c = (*c)[1:]
 			continue
 		}
@@ -742,24 +870,65 @@ type ZeroCopyPacketDataSource interface {
 	ZeroCopyReadPacketData() (data []byte, ci CaptureInfo, err error)
 }
 
+type PacketSourceOption interface {
+	apply(ps *PacketSource)
+}
+
+type packetSourceOptionFunc func(ps *PacketSource)
+
+func (f packetSourceOptionFunc) apply(ps *PacketSource) {
+	f(ps)
+}
+
+func WithLazy(lazy bool) packetSourceOptionFunc {
+	return func(ps *PacketSource) {
+		ps.Lazy = lazy
+	}
+}
+
+func WithNoCopy(noCopy bool) packetSourceOptionFunc {
+	return func(ps *PacketSource) {
+		ps.NoCopy = noCopy
+	}
+}
+
+func WithPool(pool bool) packetSourceOptionFunc {
+	return func(ps *PacketSource) {
+		ps.Pool = pool
+	}
+}
+
+func WithSkipDecodeRecovery(skipDecodeRecovery bool) packetSourceOptionFunc {
+	return func(ps *PacketSource) {
+		ps.SkipDecodeRecovery = skipDecodeRecovery
+	}
+}
+
+func WithDecodeStreamsAsDatagrams(decodeStreamsAsDatagrams bool) packetSourceOptionFunc {
+	return func(ps *PacketSource) {
+		ps.DecodeStreamsAsDatagrams = decodeStreamsAsDatagrams
+	}
+}
+
 // PacketSource reads in packets from a PacketDataSource, decodes them, and
 // returns them.
 //
 // There are currently two different methods for reading packets in through
 // a PacketSource:
 //
-// Reading With Packets Function
+// # Reading With Packets Function
 //
 // This method is the most convenient and easiest to code, but lacks
 // flexibility.  Packets returns a 'chan Packet', then asynchronously writes
 // packets into that channel.  Packets uses a blocking channel, and closes
 // it if an io.EOF is returned by the underlying PacketDataSource.  All other
 // PacketDataSource errors are ignored and discarded.
-//  for packet := range packetSource.Packets() {
-//    ...
-//  }
 //
-// Reading With NextPacket Function
+//	for packet := range packetSource.Packets() {
+//	  ...
+//	}
+//
+// # Reading With NextPacket Function
 //
 // This method is the most flexible, and exposes errors that may be
 // encountered by the underlying PacketDataSource.  It's also the fastest
@@ -767,19 +936,21 @@ type ZeroCopyPacketDataSource interface {
 // read/write.  However, it requires the user to handle errors, most
 // importantly the io.EOF error in cases where packets are being read from
 // a file.
-//  for {
-//    packet, err := packetSource.NextPacket()
-//    if err == io.EOF {
-//      break
-//    } else if err != nil {
-//      log.Println("Error:", err)
-//      continue
-//    }
-//    handlePacket(packet)  // Do something with each packet.
-//  }
+//
+//	for {
+//	  packet, err := packetSource.NextPacket()
+//	  if err == io.EOF {
+//	    break
+//	  } else if err != nil {
+//	    log.Println("Error:", err)
+//	    continue
+//	  }
+//	  handlePacket(packet)  // Do something with each packet.
+//	}
 type PacketSource struct {
-	source  PacketDataSource
-	decoder Decoder
+	zeroCopy bool
+	source   func() (data []byte, ci CaptureInfo, err error)
+	decoder  Decoder
 	// DecodeOptions is the set of options to use for decoding each piece
 	// of packet data.  This can/should be changed by the user to reflect the
 	// way packets should be decoded.
@@ -787,23 +958,50 @@ type PacketSource struct {
 	c chan Packet
 }
 
-// NewPacketSource creates a packet data source.
-func NewPacketSource(source PacketDataSource, decoder Decoder) *PacketSource {
-	return &PacketSource{
-		source:  source,
+// NewZeroCopyPacketSource creates a zero copy packet data source.
+func NewZeroCopyPacketSource(source ZeroCopyPacketDataSource, decoder Decoder, opts ...PacketSourceOption) *PacketSource {
+	ps := &PacketSource{
+		source:  source.ZeroCopyReadPacketData,
 		decoder: decoder,
 	}
+
+	for idx := range opts {
+		opts[idx].apply(ps)
+	}
+
+	return ps
+}
+
+// NewPacketSource creates a packet data source.
+func NewPacketSource(source PacketDataSource, decoder Decoder, opts ...PacketSourceOption) *PacketSource {
+	ps := &PacketSource{
+		source:  source.ReadPacketData,
+		decoder: decoder,
+	}
+
+	for idx := range opts {
+		opts[idx].apply(ps)
+	}
+
+	return ps
 }
 
 // NextPacket returns the next decoded packet from the PacketSource.  On error,
 // it returns a nil packet and a non-nil error.
 func (p *PacketSource) NextPacket() (Packet, error) {
-	data, ci, err := p.source.ReadPacketData()
+	data, ci, err := p.source()
 	if err != nil {
 		return nil, err
 	}
 	packet := NewPacket(data, p.decoder, p.DecodeOptions)
 	m := packet.Metadata()
+
+	// A zero copy source reuses its AncillaryData slice from one read to the
+	// next, as it does the data. The packet keeps a copy of the data, so it
+	// must keep a copy of the ancillary data too.
+	if !p.NoCopy && len(ci.AncillaryData) > 0 {
+		ci.AncillaryData = append([]interface{}(nil), ci.AncillaryData...)
+	}
 	m.CaptureInfo = ci
 	m.Truncated = m.Truncated || ci.CaptureLength < ci.Length
 	return packet, nil
@@ -812,29 +1010,30 @@ func (p *PacketSource) NextPacket() (Packet, error) {
 // packetsToChannel reads in all packets from the packet source and sends them
 // to the given channel. This routine terminates when a non-temporary error
 // is returned by NextPacket().
-func (p *PacketSource) packetsToChannel() {
+func (p *PacketSource) packetsToChannel(ctx context.Context) {
 	defer close(p.c)
-	for {
+	for ctx.Err() == nil {
 		packet, err := p.NextPacket()
 		if err == nil {
-			p.c <- packet
-			continue
+			select {
+			case p.c <- packet:
+				continue
+			case <-ctx.Done():
+				return
+			}
 		}
 
-		// Immediately retry for temporary network errors
-		if nerr, ok := err.(net.Error); ok && nerr.Temporary() {
-			continue
-		}
-
-		// Immediately retry for EAGAIN
-		if err == syscall.EAGAIN {
+		// if timeout error sleep briefly and retry
+		var netErr net.Error
+		if ok := errors.As(err, &netErr); ok && netErr.Timeout() {
+			time.Sleep(time.Millisecond * time.Duration(5))
 			continue
 		}
 
 		// Immediately break for known unrecoverable errors
-		if err == io.EOF || err == io.ErrUnexpectedEOF ||
-			err == io.ErrNoProgress || err == io.ErrClosedPipe || err == io.ErrShortBuffer ||
-			err == syscall.EBADF ||
+		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) ||
+			errors.Is(err, io.ErrNoProgress) || errors.Is(err, io.ErrClosedPipe) || errors.Is(err, io.ErrShortBuffer) ||
+			errors.Is(err, syscall.EBADF) ||
 			strings.Contains(err.Error(), "use of closed file") {
 			break
 		}
@@ -850,15 +1049,37 @@ func (p *PacketSource) packetsToChannel() {
 // PacketDataSource returns an io.EOF error, the channel will be closed.
 // If any other error is encountered, it is ignored.
 //
-//  for packet := range packetSource.Packets() {
-//    handlePacket(packet)  // Do something with each packet.
-//  }
+//	for packet := range packetSource.Packets() {
+//	  handlePacket(packet)  // Do something with each packet
+//	}
 //
 // If called more than once, returns the same channel.
 func (p *PacketSource) Packets() chan Packet {
+	return p.PacketsCtx(context.Background())
+}
+
+// PacketsCtx returns a channel of packets, allowing easy iterating over
+// packets.  Packets will be asynchronously read in from the underlying
+// PacketDataSource and written to the returned channel.  If the underlying
+// PacketDataSource returns an io.EOF error, the channel will be closed.
+// If any other error is encountered, it is ignored.
+// The background Go routine will be canceled as soon as the given context
+// returns an error either because it got canceled or it has reached its deadline.
+//
+//	for packet := range packetSource.PacketsCtx(context.Background()) {
+//	  handlePacket(packet)  // Do something with each packet.
+//	}
+//
+// If called more than once, returns the same channel.
+func (p *PacketSource) PacketsCtx(ctx context.Context) chan Packet {
+	if p.DecodeOptions.NoCopy && p.zeroCopy {
+		panic("PacketSource uses a zero copy datasource and NoCopy decoder option activated - Packets() uses a buffered channel hence packets are most likely overwritten")
+	}
+
+	const defaultPacketChannelSize = 1000
 	if p.c == nil {
-		p.c = make(chan Packet, 1000)
-		go p.packetsToChannel()
+		p.c = make(chan Packet, defaultPacketChannelSize)
+		go p.packetsToChannel(ctx)
 	}
 	return p.c
 }

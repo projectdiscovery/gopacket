@@ -85,11 +85,20 @@ func (u *UDP) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOpt
 		// zero out checksum bytes
 		bytes[6] = 0
 		bytes[7] = 0
+
 		csum, err := u.computeChecksum(b.Bytes(), IPProtocolUDP)
 		if err != nil {
 			return err
 		}
-		u.Checksum = csum
+		csumFolded := gopacket.FoldChecksum(csum)
+
+		// RFC768: If the computed checksum is zero, it is transmitted as all ones (the
+		// equivalent in one's complement arithmetic). An all zero transmitted
+		// checksum  value means that the transmitter generated no checksum.
+		if csumFolded == 0 {
+			csumFolded = 0xffff
+		}
+		u.Checksum = csumFolded
 	}
 	binary.BigEndian.PutUint16(bytes[6:], u.Checksum)
 	return nil
@@ -103,10 +112,16 @@ func (u *UDP) CanDecode() gopacket.LayerClass {
 // right next decoder. It tries first to decode via the
 // destination port, then the source port.
 func (u *UDP) NextLayerType() gopacket.LayerType {
-	if lt := u.DstPort.LayerType(); lt != gopacket.LayerTypePayload {
-		return lt
+	lt := u.DstPort.LayerType()
+	if lt == gopacket.LayerTypePayload {
+		lt = u.SrcPort.LayerType()
 	}
-	return u.SrcPort.LayerType()
+	// Both GUE variants share a port; the two high bits of the payload tell
+	// them apart (01 is variant 1, whose "header" is the IP packet itself).
+	if lt == LayerTypeAGUEVar0 && len(u.Payload) > 0 && u.Payload[0]>>6 == 1 {
+		return LayerTypeAGUEVar1
+	}
+	return lt
 }
 
 func decodeUDP(data []byte, p gopacket.PacketBuilder) error {
@@ -130,4 +145,26 @@ func (u *UDP) SetInternalPortsForTesting() {
 	u.dPort = make([]byte, 2)
 	binary.BigEndian.PutUint16(u.sPort, uint16(u.SrcPort))
 	binary.BigEndian.PutUint16(u.dPort, uint16(u.DstPort))
+}
+
+func (u *UDP) VerifyChecksum() (error, gopacket.ChecksumVerificationResult) {
+	bytes := append(u.Contents, u.Payload...)
+
+	existing := u.Checksum
+	verification, err := u.computeChecksum(bytes, IPProtocolUDP)
+	if err != nil {
+		return err, gopacket.ChecksumVerificationResult{}
+	}
+	correct := gopacket.FoldChecksum(verification - uint32(existing))
+	// RFC 768: a computed checksum of zero is transmitted as all ones, as
+	// SerializeTo does
+	if correct == 0 {
+		correct = 0xffff
+	}
+	return nil, gopacket.ChecksumVerificationResult{
+		// RFC 1071 receiver test: 0xffff is as valid as 0x0000
+		Valid:   existing == 0 || gopacket.FoldChecksum(verification) == 0,
+		Correct: uint32(correct),
+		Actual:  uint32(existing),
+	}
 }

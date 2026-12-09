@@ -9,6 +9,7 @@ package pcapgo
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"encoding/hex"
 	"io"
 	"log"
@@ -1842,6 +1843,218 @@ func TestNgFileReadLEZero(t *testing.T) {
 	}
 }
 
+func TestNgFileReadGzipPacket(t *testing.T) {
+	test := []byte{
+		0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00,
+		0x00, 0x13, 0xe3, 0xe2, 0xe5, 0xe5, 0x92, 0x61,
+		0x60, 0x60, 0xf0, 0xb5, 0xd1, 0x96, 0x62, 0x04,
+		0xd2, 0xff, 0xa1, 0x00, 0x24, 0x06, 0xe2, 0x8b,
+		0x40, 0xe9, 0xff, 0xff, 0x21, 0x6c, 0x36, 0x20,
+		0x56, 0x61, 0x80, 0x80, 0x50, 0x66, 0x56, 0x86,
+		0x46, 0xaf, 0x15, 0x2f, 0x58, 0x80, 0x6c, 0x0e,
+		0x90, 0x3a, 0x26, 0x66, 0x16, 0x90, 0x1c, 0x00,
+		0xf5, 0xb2, 0x32, 0x08, 0x54, 0x00, 0x00, 0x00,
+	}
+
+	buf := bytes.NewBuffer(test)
+	r, err := NewNgReader(buf, DefaultNgReaderOptions)
+	if err != nil {
+		t.Error("Unexpected error returned:", err)
+		t.FailNow()
+	}
+
+	data, ci, err := r.ReadPacketData()
+	if err != nil {
+		t.Error(err)
+		t.FailNow()
+	}
+	if !ci.Timestamp.Equal(time.Date(2014, 9, 18, 12, 13, 14, 1000, time.UTC)) {
+		t.Error("Invalid time read")
+		t.FailNow()
+	}
+	if ci.CaptureLength != 4 || ci.Length != 8 {
+		t.Error("Invalid CapLen or Len")
+	}
+	want := []byte{1, 2, 3, 4}
+	if !bytes.Equal(data, want) {
+		t.Errorf("buf mismatch:\nwant: %+v\ngot:  %+v", want, data)
+	}
+}
+
+func TestNgFileReadTruncatedGzipPacket(t *testing.T) {
+	type ngGzipTruncTest struct {
+		data        []byte
+		expectErr   error
+		description string
+	}
+
+	tests := []ngGzipTruncTest{
+		{
+			data:        []byte{},
+			expectErr:   io.EOF,
+			description: "Empty data",
+		},
+		{
+			data:        []byte{0x1f},
+			expectErr:   io.ErrUnexpectedEOF,
+			description: "Partial GZIP Header",
+		},
+		{
+			data:        []byte{0x1f, 0x8b, 0x08},
+			expectErr:   io.ErrUnexpectedEOF,
+			description: "3 bytes of gzip header, missing rest",
+		},
+	}
+	for _, test := range tests {
+		buf := bytes.NewBuffer(test.data)
+		_, err := NewNgReader(buf, DefaultNgReaderOptions)
+		if err != test.expectErr {
+			t.Errorf("Test '%s' failed: expected error %v, got %v", test.description, test.expectErr, err)
+		}
+	}
+}
+
+// A gzip stream that fails must fail once and then end in io.EOF, as a
+// damaged plain file does, or read loops that stop on io.EOF never stop.
+func TestNgGzipErrorThenEOF(t *testing.T) {
+	var file bytes.Buffer
+	zw := gzip.NewWriter(&file)
+	if _, err := zw.Write(getBasicOnePacketPcap(t).Bytes()); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Damage the CRC of the gzip trailer (the 4 bytes before the size).
+	badCRC := file.Bytes()
+	badCRC[len(badCRC)-8]++
+
+	r, err := NewNgReader(bytes.NewReader(badCRC), DefaultNgReaderOptions)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.ReadPacketData(); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.ReadPacketData(); err != gzip.ErrChecksum {
+		t.Errorf("got %v after the last packet, want %v", err, gzip.ErrChecksum)
+	}
+	if _, _, err := r.ReadPacketData(); err != io.EOF {
+		t.Errorf("got %v after the error, want io.EOF", err)
+	}
+}
+
+func getBasicOnePacketPcap(t *testing.T) *bytes.Buffer {
+	var buf bytes.Buffer
+	w, err := NewNgWriter(&buf, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Error("Unexpected error returned:", err)
+		t.FailNow()
+	}
+	err = w.WritePacket(gopacket.CaptureInfo{CaptureLength: 2, Length: 2}, []byte{1, 2})
+	if err != nil {
+		t.Error("Unexpected error returned:", err)
+		t.FailNow()
+	}
+	err = w.Flush()
+	if err != nil {
+		t.Error("Unexpected error returned:", err)
+		t.FailNow()
+	}
+	return &buf
+}
+
+// Tests that NgReader buffer discard passes along UnexpectedEOF to callers
+func TestTruncatedDiscard(t *testing.T) {
+	buf := getBasicOnePacketPcap(t)
+	buf.Truncate(buf.Len() - 1) // truncate last byte to simulate incomplete file
+	r, err := NewNgReader(buf, DefaultNgReaderOptions)
+	if err != nil {
+		t.Error("Unexpected error returned:", err)
+		t.FailNow()
+	}
+	_, _, err = r.ReadPacketData()
+	if err == io.ErrUnexpectedEOF {
+		return
+	} else {
+		t.Error("Expected io.ErrUnexpectedEOF, got:", err)
+		t.FailNow()
+	}
+}
+
+// Tests that truncated block headers return UnexpectedEOF
+func TestTruncatedBlockHeader(t *testing.T) {
+	buf := getBasicOnePacketPcap(t)
+	buf.Truncate(4) // truncate to half of the block header
+	_, err := NewNgReader(buf, DefaultNgReaderOptions)
+	if err != io.ErrUnexpectedEOF {
+		t.Error("Expected io.ErrUnexpectedEOF, got:", err)
+		t.FailNow()
+	}
+}
+
+// Tests that Resolution does not panic after a file ends in a section header without an interface
+func TestResolutionAfterTrailingSectionHeader(t *testing.T) {
+	buf := getBasicOnePacketPcap(t)
+	buf.Write([]byte{
+		0x0A, 0x0D, 0x0D, 0x0A, // Section Header
+		28, 0, 0, 0, // block total length
+		0x4D, 0x3C, 0x2B, 0x1A, // BOM
+		1, 0, 0, 0, // Version
+		0xFF, 0xFF, 0xFF, 0xFF, // Section length
+		0xFF, 0xFF, 0xFF, 0xFF, // Section length
+		28, 0, 0, 0, // block total length
+	})
+	r, err := NewNgReader(buf, DefaultNgReaderOptions)
+	if err != nil {
+		t.Error("Unexpected error returned:", err)
+		t.FailNow()
+	}
+	if _, _, err = r.ReadPacketData(); err != nil {
+		t.Error("Unexpected error returned:", err)
+		t.FailNow()
+	}
+	if _, _, err = r.ReadPacketData(); err != io.EOF {
+		t.Error("Expected io.EOF, got:", err)
+		t.FailNow()
+	}
+	if res := r.Resolution(); res != (gopacket.TimestampResolution{}) {
+		t.Error("Expected zero resolution without an interface, got:", res)
+		t.FailNow()
+	}
+}
+
+// Tests that an if_tsresol option whose divisor does not fit in 64 bits is rejected instead of dividing by zero
+func TestNgInvalidTimestampResolution(t *testing.T) {
+	for _, test := range []struct {
+		tsresol uint8
+		ok      bool
+	}{
+		{0x80 | 63, true},  // 2^-63: largest representable power of two
+		{0x80 | 64, false}, // 2^-64: 1<<64 wraps to 0
+		{0x80 | 127, false},
+		{19, true}, // 10^-19: largest representable power of ten
+		// 10^-20 to 10^-63 overflow secondMask but never to 0; they read
+		// before the fix, so they must keep reading.
+		{20, true},
+		{63, true},
+		{64, false}, // 10^64 has 2^64 as a factor: wraps to 0
+		{127, false},
+	} {
+		// SHB + IDB with a single if_tsresol option and no packets
+		file := ngMustDecode("0a0d0d0a1c0000004d3c2b1a01000000ffffffffffffffff1c000000" +
+			"010000002000000001000000000000000900010000000000000000000020000000")
+		file[48] = test.tsresol
+		_, err := NewNgReader(bytes.NewReader(file), DefaultNgReaderOptions)
+		if test.ok && err != nil {
+			t.Errorf("tsresol 0x%02x: unexpected error returned: %v", test.tsresol, err)
+		} else if !test.ok && err == nil {
+			t.Errorf("tsresol 0x%02x: expected an error, got none", test.tsresol)
+		}
+	}
+}
+
 type endlessNgPacketReader struct {
 	packet []byte
 }
@@ -1903,6 +2116,307 @@ func setupNgReadBenchmark(b *testing.B) *NgReader {
 	}
 	r.r = packetReader
 	return r
+}
+
+func TestNgReadPacketDataWithOptions(t *testing.T) {
+	data, err := os.ReadFile("tests/epb.pcapng")
+	if err != nil {
+		t.Fatalf("read file failed: %+v", err)
+	}
+	r, err := NewNgReader(bytes.NewReader(data), DefaultNgReaderOptions)
+	if err != nil {
+		t.Fatalf("init reader failed: %+v", err)
+	}
+
+	uint64V := func(v uint64) *uint64 { return &v }
+	uint32V := func(v uint32) *uint32 { return &v }
+	wantOpts := NgPacketOptions{
+		Comments: []string{
+			"this is a comment",
+			"foobar",
+		},
+		Flags: &NgEpbFlags{
+			Direction: NgEpbFlagDirectionOutbound,
+			Reception: NgEpbFlagReceptionTypeBroadcast,
+		},
+		Hashes: []NgEpbHash{
+			{
+				Algorithm: NgEpbHashAlgorithmMD5,
+				Hash:      []byte{0x90, 0x01, 0x50, 0x98, 0x3c, 0xd2, 0x4f, 0xb0, 0xd6, 0x96, 0x3f, 0x7d, 0x28, 0xe1, 0x7f, 0x72},
+			},
+			{
+				Algorithm: NgEpbHashAlgorithmCRC32,
+				Hash:      []byte{0x90, 0x01, 0x50, 0x98},
+			},
+		},
+		DropCount: uint64V(0x02),
+		PacketID:  uint64V(0x1234567890abcdef),
+		Queue:     uint32V(0x01),
+		Verdicts: []NgEpbVerdict{
+			{
+				Type: NgEpbVerdictTypeLinuxeBPFXDP,
+				Data: []byte{0, 0, 0, 0, 0, 0, 0, 0x01},
+			},
+			{
+				Type: NgEpbVerdictTypeLinuxeBPFTC,
+				Data: []byte{0, 0, 0, 0, 0, 0, 0, 0x02},
+			},
+		},
+	}
+
+	_, _, opts, err := r.ReadPacketDataWithOptions()
+	if err != nil {
+		t.Fatalf("read packets failed: %+v", err)
+	}
+
+	if !reflect.DeepEqual(opts.Comments, wantOpts.Comments) {
+		t.Fatalf("comments mismatch:\nwant: %+v\ngot:  %+v", wantOpts.Comments, opts.Comments)
+	}
+	if !reflect.DeepEqual(*opts.Flags, *wantOpts.Flags) {
+		t.Fatalf("flags mismatch:\nwant: %+v\ngot:  %+v", *wantOpts.Flags, *opts.Flags)
+	}
+	if !reflect.DeepEqual(opts.Hashes, wantOpts.Hashes) {
+		t.Fatalf("hashes mismatch:\nwant: %+v\ngot:  %+v", wantOpts.Hashes, opts.Hashes)
+	}
+	if !reflect.DeepEqual(*opts.DropCount, *wantOpts.DropCount) {
+		t.Fatalf("drop count mismatch:\nwant: %+v\ngot:  %+v", *wantOpts.DropCount, *opts.DropCount)
+	}
+	if !reflect.DeepEqual(*opts.PacketID, *wantOpts.PacketID) {
+		t.Fatalf("packet ID mismatch:\nwant: %+v\ngot:  %+v", *wantOpts.PacketID, *opts.PacketID)
+	}
+	if !reflect.DeepEqual(*opts.Queue, *wantOpts.Queue) {
+		t.Fatalf("queue mismatch:\nwant: %+v\ngot:  %+v", *wantOpts.Queue, *opts.Queue)
+	}
+	if !reflect.DeepEqual(opts.Verdicts, wantOpts.Verdicts) {
+		t.Fatalf("verdicts mismatch:\nwant: %+v\ngot:  %+v", wantOpts.Verdicts, opts.Verdicts)
+	}
+}
+
+// Tests that an empty option is returned empty instead of with the value of the option read before it
+func TestNgReadEmptyOption(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := NewNgWriter(&buf, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	wantComments := []string{"this is a comment", ""}
+	err = w.WritePacketWithOptions(gopacket.CaptureInfo{CaptureLength: 2, Length: 2}, []byte{1, 2}, NgPacketOptions{Comments: wantComments})
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	if err = w.Flush(); err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+
+	r, err := NewNgReader(&buf, DefaultNgReaderOptions)
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	_, _, opts, err := r.ReadPacketDataWithOptions()
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	if !reflect.DeepEqual(opts.Comments, wantComments) {
+		t.Fatalf("comments mismatch:\nwant: %q\ngot:  %q", wantComments, opts.Comments)
+	}
+}
+
+// Tests that a fixed size option that is too short is skipped instead of read out of bounds
+func TestNgReadShortOption(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := NewNgWriter(&buf, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	if err = w.Flush(); err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	// enhanced packet block with a 2 byte packet and a 2 byte epb_flags option (must be 4 bytes)
+	buf.Write([]byte{
+		0x06, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, // type, length
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // interface, timestamp
+		0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // captured length, original length
+		0x01, 0x02, 0x00, 0x00, // packet data + padding
+		0x02, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, // epb_flags, length 2, padded
+		0x00, 0x00, 0x00, 0x00, // end of options
+		0x2c, 0x00, 0x00, 0x00, // length
+	})
+
+	r, err := NewNgReader(&buf, DefaultNgReaderOptions)
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	data, _, opts, err := r.ReadPacketDataWithOptions()
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	if !bytes.Equal(data, []byte{1, 2}) || opts.Flags != nil {
+		t.Fatalf("got packet %v, flags %v; want [1 2] and the short epb_flags skipped", data, opts.Flags)
+	}
+}
+
+// epb_dropcount is 8 bytes; a 4 byte one is skipped the same way.
+func TestNgReadShortDropCount(t *testing.T) {
+	var buf bytes.Buffer
+	w, err := NewNgWriter(&buf, layers.LinkTypeEthernet)
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	if err = w.Flush(); err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	buf.Write([]byte{
+		0x06, 0x00, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, // type, length
+		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // interface, timestamp
+		0x02, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, // captured length, original length
+		0x01, 0x02, 0x00, 0x00, // packet data + padding
+		0x04, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, // epb_dropcount, length 4
+		0x00, 0x00, 0x00, 0x00, // end of options
+		0x2c, 0x00, 0x00, 0x00, // length
+	})
+
+	r, err := NewNgReader(&buf, DefaultNgReaderOptions)
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	data, _, opts, err := r.ReadPacketDataWithOptions()
+	if err != nil {
+		t.Fatal("Unexpected error returned:", err)
+	}
+	if !bytes.Equal(data, []byte{1, 2}) || opts.DropCount != nil {
+		t.Fatalf("got packet %v, drop count %v; want [1 2] and the short epb_dropcount skipped", data, opts.DropCount)
+	}
+}
+
+// Tests that a block which is too short for its fixed part, its packet or one of its options is an error for
+// that block, instead of a read into the blocks that follow it
+func TestNgReadPastBlock(t *testing.T) {
+	// block returns a block of the given type and body, with the total length that the body has
+	block := func(typ uint32, body ...byte) []byte {
+		total := uint32(8 + len(body) + 4)
+		return le(append(le(nil, typ, total), body...), total)
+	}
+	// comment returns a 4 byte opt_comment that claims the given length
+	comment := func(length uint32) []byte {
+		return append(le(nil, 1|length<<16), 'n', 'o', 't', 'e')
+	}
+	// epb returns the body of an enhanced packet block with 4 bytes of packet that claims the given capture length
+	epb := func(capLen uint32, options ...byte) []byte {
+		return append(le(nil, 0, 0, 0, capLen, 4, 0x04030201), options...)
+	}
+
+	for _, test := range []struct {
+		name  string
+		block []byte
+	}{
+		{"short section header", block(0x0A0D0D0A, le(nil, 0x1A2B3C4D, 1)...)},
+		{"section header option", block(0x0A0D0D0A, append(le(nil, 0x1A2B3C4D, 1, 0xffffffff, 0xffffffff), comment(100)...)...)},
+		{"short interface description", block(1, 1, 0, 0, 0)},
+		{"interface description option", block(1, append(le(nil, 1, 0), comment(100)...)...)},
+		{"short interface statistics", block(5, 0, 0, 0, 0)},
+		{"interface statistics option", block(5, append(le(nil, 0, 0, 0), comment(100)...)...)},
+		{"short enhanced packet", block(6, le(nil, 0, 0, 0, 4)...)},
+		{"enhanced packet data", block(6, epb(100)...)},
+		{"enhanced packet data up to the trailing length", block(6, epb(8)...)},
+		{"enhanced packet option", block(6, epb(4, comment(100)...)...)},
+		{"enhanced packet option up to the trailing length", block(6, epb(4, comment(8)...)...)},
+		{"enhanced packet option header", block(6, epb(4, 1, 0)...)},
+		{"short simple packet", block(3)},
+		{"short packet", block(2, le(nil, 0, 0, 0, 4)...)},
+		{"packet data", block(2, epb(100)...)},
+	} {
+		for _, zerocopy := range []bool{false, true} {
+			read := func(r *NgReader) ([]byte, error) {
+				if zerocopy {
+					data, _, err := r.ZeroCopyReadPacketData()
+					return data, err
+				}
+				data, _, err := r.ReadPacketData()
+				return data, err
+			}
+
+			// the block is the only thing between the packets of two sections
+			file := append(ngFile(0), ngEPB([]byte{1, 2, 3, 4})...)
+			file = append(file, test.block...)
+			file = append(file, ngFile(0)...)
+			file = append(file, ngEPB([]byte{5, 6, 7, 8})...)
+
+			r, err := NewNgReader(bytes.NewReader(file), DefaultNgReaderOptions)
+			if err != nil {
+				t.Fatalf("%s (zerocopy %v): unexpected error returned: %v", test.name, zerocopy, err)
+			}
+			if data, err := read(r); err != nil || !bytes.Equal(data, []byte{1, 2, 3, 4}) {
+				t.Errorf("%s (zerocopy %v): got packet %v, error %v; want [1 2 3 4]", test.name, zerocopy, data, err)
+			}
+			if _, err := read(r); err == nil || err == io.EOF || err == io.ErrUnexpectedEOF {
+				t.Errorf("%s (zerocopy %v): got error %v, want an error for the block", test.name, zerocopy, err)
+			}
+			// the reader continues with the block after it
+			if data, err := read(r); err != nil || !bytes.Equal(data, []byte{5, 6, 7, 8}) {
+				t.Errorf("%s (zerocopy %v): got packet %v, error %v; want [5 6 7 8]", test.name, zerocopy, data, err)
+			}
+			if _, err := read(r); err != io.EOF {
+				t.Errorf("%s (zerocopy %v): got error %v, want io.EOF", test.name, zerocopy, err)
+			}
+		}
+	}
+
+	// a simple packet block has no captured length, so a packet length past the end of the block is a cut packet
+	for _, length := range []uint32{8, 100} {
+		file := append(ngFile(0), block(3, le(nil, length, 0x04030201)...)...)
+		file = append(file, ngEPB([]byte{5, 6, 7, 8})...)
+		r, err := NewNgReader(bytes.NewReader(file), DefaultNgReaderOptions)
+		if err != nil {
+			t.Fatalf("simple packet of length %d: unexpected error returned: %v", length, err)
+		}
+		data, ci, err := r.ReadPacketData()
+		if err != nil || !bytes.Equal(data, []byte{1, 2, 3, 4}) || ci.Length != int(length) {
+			t.Errorf("simple packet of length %d: got packet %v of length %d, error %v; want [1 2 3 4]", length, data, ci.Length, err)
+		}
+		if data, _, err := r.ReadPacketData(); err != nil || !bytes.Equal(data, []byte{5, 6, 7, 8}) {
+			t.Errorf("simple packet of length %d: got packet %v, error %v; want [5 6 7 8]", length, data, err)
+		}
+	}
+
+	// decryption secrets are read in front of the first interface
+	for _, secrets := range [][]byte{
+		block(0x0A, le(nil, 0x544c534b)...),
+		block(0x0A, le(nil, 0x544c534b, 100, 0)...),
+	} {
+		file := append(ngFile(0)[:28], secrets...)
+		file = append(file, ngFile(0)[28:]...)
+		if _, err := NewNgReader(bytes.NewReader(file), DefaultNgReaderOptions); err == nil || err == io.ErrUnexpectedEOF {
+			t.Errorf("decryption secrets % x: got error %v, want an error for the block", secrets, err)
+		}
+	}
+
+	// name resolution records and their padding are cut at the end of the block instead
+	for _, records := range [][]byte{
+		block(4, 9, 0, 1, 0, 0),
+		block(4, 9, 0, 5, 0, 0, 0),
+	} {
+		file := append(ngFile(0), records...)
+		file = append(file, ngEPB([]byte{1, 2, 3, 4})...)
+		r, err := NewNgReader(bytes.NewReader(file), DefaultNgReaderOptions)
+		if err != nil {
+			t.Fatalf("name resolution % x: unexpected error returned: %v", records, err)
+		}
+		if data, _, err := r.ReadPacketData(); err != nil || !bytes.Equal(data, []byte{1, 2, 3, 4}) {
+			t.Errorf("name resolution % x: got packet %v, error %v; want [1 2 3 4]", records, data, err)
+		}
+	}
+
+	// a total length that doesn't cover the block header and the trailing length can't be skipped
+	for _, total := range []uint32{0, 8, 11} {
+		file := le(ngFile(0), 5, total, total, 0, 0, 0)
+		r, err := NewNgReader(bytes.NewReader(file), DefaultNgReaderOptions)
+		if err != nil {
+			t.Fatalf("total length %d: unexpected error returned: %v", total, err)
+		}
+		if _, _, err = r.ReadPacketData(); err == nil || err == io.EOF || err == io.ErrUnexpectedEOF {
+			t.Errorf("total length %d: got error %v, want an error for the block", total, err)
+		}
+	}
 }
 
 func BenchmarkNgReadPacketData(b *testing.B) {

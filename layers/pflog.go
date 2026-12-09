@@ -40,9 +40,10 @@ type PFLog struct {
 }
 
 func (pf *PFLog) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
-	if len(data) < 60 {
+	// Direction is read from data[60], so 61 bytes are required.
+	if len(data) < 61 {
 		df.SetTruncated()
-		return errors.New("PFLog data less than 60 bytes")
+		return errors.New("PFLog data less than 61 bytes")
 	}
 	pf.Length = data[0]
 	pf.Family = ProtocolFamily(data[1])
@@ -57,10 +58,10 @@ func (pf *PFLog) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error 
 	pf.RuleUID = binary.BigEndian.Uint32(data[52:56])
 	pf.RulePID = int32(binary.BigEndian.Uint32(data[56:60]))
 	pf.Direction = PFDirection(data[60])
-	if pf.Length%4 != 1 {
-		return errors.New("PFLog header length should be 3 less than multiple of 4")
+	actualLength := int(pf.Length)
+	if pf.Length%4 == 1 {
+		actualLength += 3
 	}
-	actualLength := int(pf.Length) + 3
 	if len(data) < actualLength {
 		return fmt.Errorf("PFLog data size < %d", actualLength)
 	}

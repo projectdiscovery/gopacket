@@ -11,13 +11,14 @@ package main
 import (
 	"flag"
 	"fmt"
-	"github.com/projectdiscovery/gopacket/dumpcommand"
-	"github.com/projectdiscovery/gopacket/examples/util"
-	"github.com/projectdiscovery/gopacket/pcap"
 	"log"
 	"os"
 	"strings"
 	"time"
+
+	"github.com/projectdiscovery/gopacket/dumpcommand"
+	"github.com/projectdiscovery/gopacket/examples/util"
+	"github.com/projectdiscovery/gopacket/pcap"
 )
 
 var iface = flag.String("i", "eth0", "Interface to read packets from")

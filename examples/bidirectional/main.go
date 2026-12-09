@@ -11,13 +11,14 @@ package main
 import (
 	"flag"
 	"fmt"
+	"log"
+	"time"
+
 	"github.com/projectdiscovery/gopacket"
 	"github.com/projectdiscovery/gopacket/examples/util"
 	"github.com/projectdiscovery/gopacket/layers"
 	"github.com/projectdiscovery/gopacket/pcap"
 	"github.com/projectdiscovery/gopacket/tcpassembly"
-	"log"
-	"time"
 )
 
 var iface = flag.String("i", "eth0", "Interface to get packets from")

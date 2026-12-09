@@ -11,8 +11,9 @@ package layers
 
 import (
 	"fmt"
-	"github.com/projectdiscovery/gopacket"
 	"net"
+
+	"github.com/projectdiscovery/gopacket"
 )
 
 type NDPChassisType uint8

@@ -46,7 +46,20 @@ func (s *SCTP) TransportFlow() gopacket.Flow {
 }
 
 func decodeWithSCTPChunkTypePrefix(data []byte, p gopacket.PacketBuilder) error {
+	if len(data) == 0 {
+		return nil
+	}
+	if len(data) < 4 {
+		p.SetTruncated()
+		return errors.New("invalid SCTP chunk length")
+	}
 	chunkType := SCTPChunkType(data[0])
+	if SCTPChunkTypeMetadata[chunkType].DecodeWith == nil {
+		// A chunk type we have no decoder for still carries its length, so
+		// skip over it and keep decoding the chunks bundled behind it
+		// (RFC 9260 3.2) instead of failing the rest of the packet.
+		return decodeSCTPChunkTypeUnknown(data, p)
+	}
 	return chunkType.Decode(data, p)
 }
 
@@ -88,6 +101,13 @@ func (t *SCTP) CanDecode() gopacket.LayerClass {
 }
 
 func (t *SCTP) NextLayerType() gopacket.LayerType {
+	// Check if either source or destination port indicates a known protocol
+	if lt := t.SrcPort.LayerType(); lt != gopacket.LayerTypePayload {
+		return lt
+	}
+	if lt := t.DstPort.LayerType(); lt != gopacket.LayerTypePayload {
+		return lt
+	}
 	return gopacket.LayerTypePayload
 }
 
@@ -113,12 +133,21 @@ func roundUpToNearest4(i int) int {
 }
 
 func decodeSCTPChunk(data []byte) (SCTPChunk, error) {
+	if len(data) < 4 {
+		return SCTPChunk{}, errors.New("invalid SCTP chunk length")
+	}
 	length := binary.BigEndian.Uint16(data[2:4])
 	if length < 4 {
 		return SCTPChunk{}, errors.New("invalid SCTP chunk length")
 	}
 	actual := roundUpToNearest4(int(length))
 	ct := SCTPChunkType(data[0])
+	if ct == SCTPChunkTypeData && length < 16 {
+		return SCTPChunk{}, errors.New("invalid SCTP data chunk length")
+	}
+	if len(data) < actual {
+		return SCTPChunk{}, errors.New("SCTP chunk length exceeds remaining packet length")
+	}
 
 	// For SCTP Data, use a separate layer for the payload
 	delta := 0
@@ -136,6 +165,29 @@ func decodeSCTPChunk(data []byte) (SCTPChunk, error) {
 	}, nil
 }
 
+func decodeSCTPDataChunk(data []byte) (SCTPChunk, error) {
+	if len(data) < 4 {
+		return SCTPChunk{}, errors.New("invalid SCTP chunk length")
+	}
+	length := binary.BigEndian.Uint16(data[2:4])
+	if length < 16 {
+		return SCTPChunk{}, errors.New("invalid SCTP data chunk length")
+	}
+	actual := roundUpToNearest4(int(length))
+	if len(data) < actual {
+		return SCTPChunk{}, errors.New("SCTP data chunk length exceeds remaining packet length")
+	}
+	ct := SCTPChunkType(data[0])
+
+	return SCTPChunk{
+		Type:         ct,
+		Flags:        data[1],
+		Length:       length,
+		ActualLength: actual,
+		BaseLayer:    BaseLayer{data[:actual], data[actual:]},
+	}, nil
+}
+
 // SCTPParameter is a TLV parameter inside a SCTPChunk.
 type SCTPParameter struct {
 	Type         uint16
@@ -144,14 +196,34 @@ type SCTPParameter struct {
 	Value        []byte
 }
 
-func decodeSCTPParameter(data []byte) SCTPParameter {
+// Minimum lengths covering the fixed fields each SCTP decoder reads.
+const (
+	sctpParameterMinLength = 4
+	sctpInitMinLength      = 20
+	sctpSackMinLength      = 16
+	sctpShutdownMinLength  = 8
+)
+
+func decodeSCTPParameter(data []byte) (SCTPParameter, error) {
+	if len(data) < sctpParameterMinLength {
+		return SCTPParameter{}, errors.New("invalid SCTP parameter length")
+	}
 	length := binary.BigEndian.Uint16(data[2:4])
+	if length < sctpParameterMinLength || int(length) > len(data) {
+		return SCTPParameter{}, errors.New("invalid SCTP parameter length")
+	}
 	return SCTPParameter{
 		Type:         binary.BigEndian.Uint16(data[0:2]),
 		Length:       length,
 		Value:        data[4:length],
 		ActualLength: roundUpToNearest4(int(length)),
-	}
+	}, nil
+}
+
+// nextSCTPParameter skips past p. The last parameter's padding may lie
+// outside the chunk length (RFC 9260 3.2), so the skip is clamped.
+func nextSCTPParameter(data []byte, p SCTPParameter) []byte {
+	return data[min(p.ActualLength, len(data)):]
 }
 
 func (p SCTPParameter) Bytes() []byte {
@@ -214,6 +286,7 @@ type SCTPData struct {
 	StreamId                              uint16
 	StreamSequence                        uint16
 	PayloadProtocol                       SCTPPayloadProtocol
+	Payload                               []byte
 }
 
 // LayerType returns gopacket.LayerTypeSCTPData.
@@ -243,6 +316,7 @@ const (
 	SCTPPayloadDDPSegment                     = 16
 	SCTPPayloadDDPStream                      = 17
 	SCTPPayloadS1AP                           = 18
+	SCTPPayloadDiameter                       = 46
 )
 
 func (p SCTPPayloadProtocol) String() string {
@@ -285,15 +359,20 @@ func (p SCTPPayloadProtocol) String() string {
 		return "DDPStream"
 	case SCTPPayloadS1AP:
 		return "S1AP"
+	case SCTPPayloadDiameter:
+		return "Diameter"
 	}
 	return fmt.Sprintf("Unknown(%d)", p)
 }
 
 func decodeSCTPData(data []byte, p gopacket.PacketBuilder) error {
-	chunk, err := decodeSCTPChunk(data)
+	chunk, err := decodeSCTPDataChunk(data)
 	if err != nil {
 		return err
 	}
+	// The user data ends at Length; the bytes up to ActualLength are chunk
+	// padding, which the receiver discards (RFC 9260 3.3.1).
+	l := int(chunk.Length)
 	sc := &SCTPData{
 		SCTPChunk:       chunk,
 		Unordered:       data[1]&0x4 != 0,
@@ -303,20 +382,24 @@ func decodeSCTPData(data []byte, p gopacket.PacketBuilder) error {
 		StreamId:        binary.BigEndian.Uint16(data[8:10]),
 		StreamSequence:  binary.BigEndian.Uint16(data[10:12]),
 		PayloadProtocol: SCTPPayloadProtocol(binary.BigEndian.Uint32(data[12:16])),
+		Payload:         []byte{},
+	}
+	if l >= 16 {
+		sc.Payload = data[16:l]
 	}
 	// Length is the length in bytes of the data, INCLUDING the 16-byte header.
 	p.AddLayer(sc)
-	return p.NextDecoder(gopacket.LayerTypePayload)
+	return p.NextDecoder(gopacket.DecodeFunc(decodeWithSCTPChunkTypePrefix))
 }
 
 // SerializeTo is for gopacket.SerializableLayer.
 func (sc SCTPData) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeOptions) error {
-	payload := b.Bytes()
-	// Pad the payload to a 32 bit boundary
-	if rem := len(payload) % 4; rem != 0 {
-		b.AppendBytes(4 - rem)
+	payload := sc.Payload
+	length := len(payload) + 16
+
+	if rem := length % 4; rem != 0 {
+		length += 4 - rem
 	}
-	length := 16
 	bytes, err := b.PrependBytes(length)
 	if err != nil {
 		return err
@@ -333,11 +416,14 @@ func (sc SCTPData) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.Seriali
 		flags |= 0x1
 	}
 	bytes[1] = flags
-	binary.BigEndian.PutUint16(bytes[2:4], uint16(length+len(payload)))
+	binary.BigEndian.PutUint16(bytes[2:4], sc.Length)
 	binary.BigEndian.PutUint32(bytes[4:8], sc.TSN)
 	binary.BigEndian.PutUint16(bytes[8:10], sc.StreamId)
 	binary.BigEndian.PutUint16(bytes[10:12], sc.StreamSequence)
 	binary.BigEndian.PutUint32(bytes[12:16], uint32(sc.PayloadProtocol))
+	copy(bytes[16:], payload)
+	// Zero the padding rather than leave what the buffer held before.
+	clear(bytes[16+len(payload):])
 	return nil
 }
 
@@ -369,6 +455,9 @@ func decodeSCTPInit(data []byte, p gopacket.PacketBuilder) error {
 	if err != nil {
 		return err
 	}
+	if chunk.Length < sctpInitMinLength {
+		return errors.New("invalid SCTP init chunk length")
+	}
 	sc := &SCTPInit{
 		SCTPChunk:                      chunk,
 		InitiateTag:                    binary.BigEndian.Uint32(data[4:8]),
@@ -379,9 +468,12 @@ func decodeSCTPInit(data []byte, p gopacket.PacketBuilder) error {
 	}
 	paramData := data[20:sc.ActualLength]
 	for len(paramData) > 0 {
-		p := SCTPInitParameter(decodeSCTPParameter(paramData))
-		paramData = paramData[p.ActualLength:]
-		sc.Parameters = append(sc.Parameters, p)
+		param, err := decodeSCTPParameter(paramData)
+		if err != nil {
+			return err
+		}
+		paramData = nextSCTPParameter(paramData, param)
+		sc.Parameters = append(sc.Parameters, SCTPInitParameter(param))
 	}
 	p.AddLayer(sc)
 	return p.NextDecoder(gopacket.DecodeFunc(decodeWithSCTPChunkTypePrefix))
@@ -430,6 +522,9 @@ func decodeSCTPSack(data []byte, p gopacket.PacketBuilder) error {
 	if err != nil {
 		return err
 	}
+	if chunk.Length < sctpSackMinLength {
+		return errors.New("invalid SCTP sack chunk length")
+	}
 	sc := &SCTPSack{
 		SCTPChunk:                      chunk,
 		CumulativeTSNAck:               binary.BigEndian.Uint32(data[4:8]),
@@ -439,10 +534,9 @@ func decodeSCTPSack(data []byte, p gopacket.PacketBuilder) error {
 	}
 	// We maximize gapAcks and dupTSNs here so we're not allocating tons
 	// of memory based on a user-controlable field.  Our maximums are not exact,
-	// but should give us sane defaults... we'll still hit slice boundaries and
-	// fail if the user-supplied values are too high (in the for loops below), but
-	// the amount of memory we'll have allocated because of that should be small
-	// (< sc.ActualLength)
+	// but should give us sane defaults... counts too high for the chunk are
+	// rejected below, and the amount of memory we'll have allocated by then
+	// should be small (< sc.ActualLength)
 	gapAcks := sc.SCTPChunk.ActualLength / 2
 	dupTSNs := (sc.SCTPChunk.ActualLength - gapAcks*2) / 4
 	if gapAcks > int(sc.NumGapACKs) {
@@ -453,7 +547,13 @@ func decodeSCTPSack(data []byte, p gopacket.PacketBuilder) error {
 	}
 	sc.GapACKs = make([]uint16, 0, gapAcks)
 	sc.DuplicateTSNs = make([]uint32, 0, dupTSNs)
-	bytesRemaining := data[16:]
+	bytesRemaining := data[sctpSackMinLength:sc.Length]
+
+	// Counts are attacker-controlled; reject them if the chunk can't hold
+	// the entries they announce.
+	if 2*int(sc.NumGapACKs)+4*int(sc.NumDuplicateTSNs) > len(bytesRemaining) {
+		return errors.New("SCTP sack counts exceed chunk length")
+	}
 	for i := 0; i < int(sc.NumGapACKs); i++ {
 		sc.GapACKs = append(sc.GapACKs, binary.BigEndian.Uint16(bytesRemaining[:2]))
 		bytesRemaining = bytesRemaining[2:]
@@ -519,9 +619,16 @@ func decodeSCTPHeartbeat(data []byte, p gopacket.PacketBuilder) error {
 	}
 	paramData := data[4:sc.Length]
 	for len(paramData) > 0 {
-		p := SCTPHeartbeatParameter(decodeSCTPParameter(paramData))
-		paramData = paramData[p.ActualLength:]
-		sc.Parameters = append(sc.Parameters, p)
+		param, err := decodeSCTPParameter(paramData)
+		if err != nil {
+			// The chunk length is valid, so the chunks bundled behind this
+			// one can still be found. Receivers echo the heartbeat body
+			// without parsing it, so a malformed parameter must not hide
+			// them.
+			break
+		}
+		paramData = nextSCTPParameter(paramData, param)
+		sc.Parameters = append(sc.Parameters, SCTPHeartbeatParameter(param))
 	}
 	p.AddLayer(sc)
 	return p.NextDecoder(gopacket.DecodeFunc(decodeWithSCTPChunkTypePrefix))
@@ -575,9 +682,12 @@ func decodeSCTPError(data []byte, p gopacket.PacketBuilder) error {
 	}
 	paramData := data[4:sc.Length]
 	for len(paramData) > 0 {
-		p := SCTPErrorParameter(decodeSCTPParameter(paramData))
-		paramData = paramData[p.ActualLength:]
-		sc.Parameters = append(sc.Parameters, p)
+		param, err := decodeSCTPParameter(paramData)
+		if err != nil {
+			return err
+		}
+		paramData = nextSCTPParameter(paramData, param)
+		sc.Parameters = append(sc.Parameters, SCTPErrorParameter(param))
 	}
 	p.AddLayer(sc)
 	return p.NextDecoder(gopacket.DecodeFunc(decodeWithSCTPChunkTypePrefix))
@@ -615,6 +725,9 @@ func decodeSCTPShutdown(data []byte, p gopacket.PacketBuilder) error {
 	chunk, err := decodeSCTPChunk(data)
 	if err != nil {
 		return err
+	}
+	if chunk.Length < sctpShutdownMinLength {
+		return errors.New("invalid SCTP shutdown chunk length")
 	}
 	sc := &SCTPShutdown{
 		SCTPChunk:        chunk,

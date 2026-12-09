@@ -10,10 +10,11 @@ package layers
 
 import (
 	"crypto/rand"
-	"github.com/projectdiscovery/gopacket"
 	"io"
 	"reflect"
 	"testing"
+
+	"github.com/projectdiscovery/gopacket"
 )
 
 //******************************************************************************

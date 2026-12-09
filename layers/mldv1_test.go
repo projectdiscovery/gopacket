@@ -18,24 +18,27 @@ import (
 // Frame 3: 90 bytes on wire (720 bits), 90 bytes captured (720 bits)
 // Ethernet II, Src: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8), Dst: IPv6mcast_01 (33:33:00:00:00:01)
 // Internet Protocol Version 6, Src: fe80::b2a8:6eff:fe0c:d4e8, Dst: ff02::1
-//  0110 .... = Version: 6
-//  .... 0000 0000 .... .... .... .... .... = Traffic Class: 0x00 (DSCP: CS0, ECN: Not-ECT)
-//  .... .... .... 0000 0000 0000 0000 0000 = Flow Label: 0x00000
-//  Payload Length: 36
-//  Next Header: IPv6 Hop-by-Hop Option (0)
-//  Hop Limit: 1
-//  Source: fe80::b2a8:6eff:fe0c:d4e8
-//  Destination: ff02::1
-//  [Source SA MAC: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8)]
-//  IPv6 Hop-by-Hop Option
+//
+//	0110 .... = Version: 6
+//	.... 0000 0000 .... .... .... .... .... = Traffic Class: 0x00 (DSCP: CS0, ECN: Not-ECT)
+//	.... .... .... 0000 0000 0000 0000 0000 = Flow Label: 0x00000
+//	Payload Length: 36
+//	Next Header: IPv6 Hop-by-Hop Option (0)
+//	Hop Limit: 1
+//	Source: fe80::b2a8:6eff:fe0c:d4e8
+//	Destination: ff02::1
+//	[Source SA MAC: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8)]
+//	IPv6 Hop-by-Hop Option
+//
 // Internet Control Message Protocol v6
-//  Type: Multicast Listener Query (130)
-//  Code: 0
-//  Checksum: 0x623a [correct]
-//  [Checksum Status: Good]
-//  Maximum Response Code: 10000
-//  Reserved: 0000
-//  Multicast Address: ::
+//
+//	Type: Multicast Listener Query (130)
+//	Code: 0
+//	Checksum: 0x623a [correct]
+//	[Checksum Status: Good]
+//	Maximum Response Code: 10000
+//	Reserved: 0000
+//	Multicast Address: ::
 var testPacketMulticastListenerQueryMessageV1 = []byte{
 	0x33, 0x33, 0x00, 0x00, 0x00, 0x01, 0xb0, 0xa8, 0x6e, 0x0c, 0xd4, 0xe8, 0x86, 0xdd, 0x60, 0x00,
 	0x00, 0x00, 0x00, 0x24, 0x00, 0x01, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb2, 0xa8,
@@ -51,7 +54,7 @@ func TestPacketMulticastListenerQueryMessageV1(t *testing.T) {
 		t.Error("Failed to decode packet:", p.ErrorLayer().Error())
 	}
 	checkLayers(p, []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv6, LayerTypeIPv6HopByHop, LayerTypeICMPv6, LayerTypeMLDv1MulticastListenerQuery}, t)
-	// See https://github.com/projectdiscovery/gopacket/issues/517
+	// See https://github.com/google/gopacket/issues/517
 	// checkSerialization(p, t)
 }
 
@@ -60,24 +63,27 @@ func TestPacketMulticastListenerQueryMessageV1(t *testing.T) {
 //
 // Ethernet II, Src: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8), Dst: IPv6mcast_01 (33:33:00:00:00:01)
 // Internet Protocol Version 6, Src: fe80::b2a8:6eff:fe0c:d4e8, Dst: ff02::1
-//  0110 .... = Version: 6
-//  .... 0000 0000 .... .... .... .... .... = Traffic Class: 0x00 (DSCP: CS0, ECN: Not-ECT)
-//  .... .... .... 0000 0000 0000 0000 0000 = Flow Label: 0x00000
-//  Payload Length: 36
-//  Next Header: IPv6 Hop-by-Hop Option (0)
-//  Hop Limit: 1
-//  Source: fe80::b2a8:6eff:fe0c:d4e8
-//  Destination: ff02::1
-//  [Source SA MAC: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8)]
-//  IPv6 Hop-by-Hop Option
+//
+//	0110 .... = Version: 6
+//	.... 0000 0000 .... .... .... .... .... = Traffic Class: 0x00 (DSCP: CS0, ECN: Not-ECT)
+//	.... .... .... 0000 0000 0000 0000 0000 = Flow Label: 0x00000
+//	Payload Length: 36
+//	Next Header: IPv6 Hop-by-Hop Option (0)
+//	Hop Limit: 1
+//	Source: fe80::b2a8:6eff:fe0c:d4e8
+//	Destination: ff02::1
+//	[Source SA MAC: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8)]
+//	IPv6 Hop-by-Hop Option
+//
 // Internet Control Message Protocol v6
-//  Type: Multicast Listener Report (131)
-//  Code: 0
-//  Checksum: 0x623a [incorrect]
-//  [Checksum Status: Invalid]
-//  Maximum Response Code: 10000
-//  Reserved: 0000
-//  Multicast Address: ff02::db8:1122:3344
+//
+//	Type: Multicast Listener Report (131)
+//	Code: 0
+//	Checksum: 0x623a [incorrect]
+//	[Checksum Status: Invalid]
+//	Maximum Response Code: 10000
+//	Reserved: 0000
+//	Multicast Address: ff02::db8:1122:3344
 var testPacketMulticastListenerReportMessageV1 = []byte{
 	0x33, 0x33, 0x00, 0x00, 0x00, 0x01, 0xb0, 0xa8, 0x6e, 0x0c, 0xd4, 0xe8, 0x86, 0xdd, 0x60, 0x00,
 	0x00, 0x00, 0x00, 0x24, 0x00, 0x01, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb2, 0xa8,
@@ -93,7 +99,7 @@ func TestPacketMulticastListenerReportMessageV1(t *testing.T) {
 		t.Error("Failed to decode packet:", p.ErrorLayer().Error())
 	}
 	checkLayers(p, []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv6, LayerTypeIPv6HopByHop, LayerTypeICMPv6, LayerTypeMLDv1MulticastListenerReport}, t)
-	// See https://github.com/projectdiscovery/gopacket/issues/517
+	// See https://github.com/google/gopacket/issues/517
 	// checkSerialization(p, t)
 }
 
@@ -102,24 +108,27 @@ func TestPacketMulticastListenerReportMessageV1(t *testing.T) {
 //
 // Ethernet II, Src: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8), Dst: IPv6mcast_01 (33:33:00:00:00:01)
 // Internet Protocol Version 6, Src: fe80::b2a8:6eff:fe0c:d4e8, Dst: ff02::1
-//  0110 .... = Version: 6
-//  .... 0000 0000 .... .... .... .... .... = Traffic Class: 0x00 (DSCP: CS0, ECN: Not-ECT)
-//  .... .... .... 0000 0000 0000 0000 0000 = Flow Label: 0x00000
-//  Payload Length: 36
-//  Next Header: IPv6 Hop-by-Hop Option (0)
-//  Hop Limit: 1
-//  Source: fe80::b2a8:6eff:fe0c:d4e8
-//  Destination: ff02::1
-//  [Source SA MAC: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8)]
-//  IPv6 Hop-by-Hop Option
+//
+//	0110 .... = Version: 6
+//	.... 0000 0000 .... .... .... .... .... = Traffic Class: 0x00 (DSCP: CS0, ECN: Not-ECT)
+//	.... .... .... 0000 0000 0000 0000 0000 = Flow Label: 0x00000
+//	Payload Length: 36
+//	Next Header: IPv6 Hop-by-Hop Option (0)
+//	Hop Limit: 1
+//	Source: fe80::b2a8:6eff:fe0c:d4e8
+//	Destination: ff02::1
+//	[Source SA MAC: JuniperN_0c:d4:e8 (b0:a8:6e:0c:d4:e8)]
+//	IPv6 Hop-by-Hop Option
+//
 // Internet Control Message Protocol v6
-//  Type: Multicast Listener Done (132)
-//  Code: 0
-//  Checksum: 0x623a [incorrect]
-//  [Checksum Status: Invalid]
-//  Maximum Response Code: 10000
-//  Reserved: 0000
-//  Multicast Address: ff02::db8:1122:3344
+//
+//	Type: Multicast Listener Done (132)
+//	Code: 0
+//	Checksum: 0x623a [incorrect]
+//	[Checksum Status: Invalid]
+//	Maximum Response Code: 10000
+//	Reserved: 0000
+//	Multicast Address: ff02::db8:1122:3344
 var testPacketMulticastListenerDoneMessageV1 = []byte{
 	0x33, 0x33, 0x00, 0x00, 0x00, 0x01, 0xb0, 0xa8, 0x6e, 0x0c, 0xd4, 0xe8, 0x86, 0xdd, 0x60, 0x00,
 	0x00, 0x00, 0x00, 0x24, 0x00, 0x01, 0xfe, 0x80, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xb2, 0xa8,
@@ -135,6 +144,30 @@ func TestPacketMulticastListenerDoneMessageV1(t *testing.T) {
 		t.Error("Failed to decode packet:", p.ErrorLayer().Error())
 	}
 	checkLayers(p, []gopacket.LayerType{LayerTypeEthernet, LayerTypeIPv6, LayerTypeIPv6HopByHop, LayerTypeICMPv6, LayerTypeMLDv1MulticastListenerDone}, t)
-	// See https://github.com/projectdiscovery/gopacket/issues/517
+	// See https://github.com/google/gopacket/issues/517
 	// checkSerialization(p, t)
+}
+
+// TestMLDQueryTrailingBytes sends an MLD Query of 25 to 27 octets to the
+// MLDv1 decoder, which keeps the extra octets as payload, instead of the
+// MLDv2 decoder, which needs 28 octets.
+func TestMLDQueryTrailingBytes(t *testing.T) {
+	for extra := 1; extra <= 3; extra++ {
+		data := append([]byte{}, testPacketMulticastListenerQueryMessageV1...)
+		data = append(data, make([]byte, extra)...)
+		data[14+5] += byte(extra) // IPv6 payload length
+		p := gopacket.NewPacket(data, LinkTypeEthernet, gopacket.Default)
+		if p.ErrorLayer() != nil {
+			t.Errorf("%d extra octets: %v", extra, p.ErrorLayer().Error())
+			continue
+		}
+		q, ok := p.Layer(LayerTypeMLDv1MulticastListenerQuery).(*MLDv1MulticastListenerQueryMessage)
+		if !ok {
+			t.Errorf("%d extra octets: no MLDv1 query layer", extra)
+			continue
+		}
+		if len(q.Payload) != extra {
+			t.Errorf("%d extra octets: payload has %d bytes", extra, len(q.Payload))
+		}
+	}
 }

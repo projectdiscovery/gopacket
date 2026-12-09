@@ -8,13 +8,14 @@ package pcap
 
 import (
 	"bytes"
-	"github.com/projectdiscovery/gopacket"
-	"github.com/projectdiscovery/gopacket/layers"
-	"github.com/projectdiscovery/gopacket/pcapgo"
 	"io/ioutil"
 	"reflect"
 	"testing"
 	"time"
+
+	"github.com/projectdiscovery/gopacket"
+	"github.com/projectdiscovery/gopacket/layers"
+	"github.com/projectdiscovery/gopacket/pcapgo"
 )
 
 func TestPCAPGoWrite(t *testing.T) {

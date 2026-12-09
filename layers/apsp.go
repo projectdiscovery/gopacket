@@ -4,6 +4,10 @@
 // Use of this source code is governed by a BSD-style license
 // that can be found in the LICENSE file in the root of the source
 // tree.
+// Copyright 2025 The GoPacket Authors. All rights reserved.
+//
+// Use of this source code is governed by a BSD-style license that can be found
+// in the LICENSE file in the root of the source tree.
 
 // This file implements the Andromeda PSP header, a specialized version of the PSP header.
 
@@ -70,7 +74,7 @@ func (l *APSP) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 // SerializeTo writes the serialized form of this layer into the
 // SerializationBuffer, implementing gopacket.SerializableLayer.
 // See the docs for gopacket.SerializableLayer for more info.
-func (l APSP) SerializeTo(buf gopacket.SerializeBuffer, opts gopacket.SerializeOptions) error {
+func (l APSP) SerializeTo(buf gopacket.SerializeBuffer, _ gopacket.SerializeOptions) error {
 	b := l.LayerContents()
 	writeTo, err := buf.PrependBytes(len(b))
 	if err != nil {

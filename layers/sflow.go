@@ -133,6 +133,11 @@ func (sdf SFlowSourceFormat) String() string {
 }
 
 func decodeSFlow(data []byte, p gopacket.PacketBuilder) error {
+	// A sampled sFlow datagram nested too deep is left as payload, see
+	// sflowHeaderDecoder.
+	if h, sampled := p.(*sflowHeaderDecoder); sampled && h.depth > maxSampledSFlowDepth {
+		return gopacket.LayerTypePayload.Decode(data, p)
+	}
 	s := &SFlowDatagram{}
 	err := s.DecodeFromBytes(data, p)
 	if err != nil {
@@ -161,26 +166,28 @@ type SFlowDatagram struct {
 // An SFlow  datagram's outer container has the following
 // structure:
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |           int sFlow version (2|4|5)           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |   int IP version of the Agent (1=v4|2=v6)     |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /    Agent IP address (v4=4byte|v6=16byte)      /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               int sub agent id                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |         int datagram sequence number          |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |            int switch uptime in ms            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |          int n samples in datagram            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                  n samples                    /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+// SFlowDataFormat
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |           int sFlow version (2|4|5)           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |   int IP version of the Agent (1=v4|2=v6)     |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /    Agent IP address (v4=4byte|v6=16byte)      /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               int sub agent id                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |         int datagram sequence number          |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |            int switch uptime in ms            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |          int n samples in datagram            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /                  n samples                    /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 // SFlowDataFormat encodes the EnterpriseID in the most
 // significant 12 bits, and the SampleType in the least significant
@@ -298,10 +305,28 @@ func (s SFlowIPType) Length() int {
 }
 
 func (s *SFlowDatagram) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+	// start from a clean layer: DecodingLayerParser reuses one per packet
+	*s = SFlowDatagram{}
+
 	var agentAddressType SFlowIPType
 
+	// a sampled datagram's own sampled packets are one level deeper
+	depth := 0
+	if h, sampled := df.(*sflowHeaderDecoder); sampled {
+		depth = h.depth
+	}
+
+	if len(data) < 8 {
+		df.SetTruncated()
+		return errors.New("SFlow datagram too short")
+	}
 	data, s.DatagramVersion = data[4:], binary.BigEndian.Uint32(data[:4])
 	data, agentAddressType = data[4:], SFlowIPType(binary.BigEndian.Uint32(data[:4]))
+	// agent address + subAgentID + sequence + uptime + sampleCount = agentAddr + 16.
+	if len(data) < agentAddressType.Length()+16 {
+		df.SetTruncated()
+		return errors.New("SFlow datagram too short for agent address and header")
+	}
 	data, s.AgentAddress = data[agentAddressType.Length():], data[:agentAddressType.Length()]
 	data, s.SubAgentID = data[4:], binary.BigEndian.Uint32(data[:4])
 	data, s.SequenceNumber = data[4:], binary.BigEndian.Uint32(data[:4])
@@ -312,11 +337,16 @@ func (s *SFlowDatagram) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback)
 		return fmt.Errorf("SFlow Datagram has invalid sample length: %d", s.SampleCount)
 	}
 	for i := uint32(0); i < s.SampleCount; i++ {
+		if err := sflowNeed(&data, 4, "sample header"); err != nil {
+			df.SetTruncated()
+			return err
+		}
 		sdf := SFlowDataFormat(binary.BigEndian.Uint32(data[:4]))
 		_, sampleType := sdf.decode()
+		sampleStart := data
 		switch sampleType {
 		case SFlowTypeFlowSample:
-			if flowSample, err := decodeFlowSample(&data, false); err == nil {
+			if flowSample, err := decodeFlowSample(&data, false, depth); err == nil {
 				s.FlowSamples = append(s.FlowSamples, flowSample)
 			} else {
 				return err
@@ -328,7 +358,7 @@ func (s *SFlowDatagram) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback)
 				return err
 			}
 		case SFlowTypeExpandedFlowSample:
-			if flowSample, err := decodeFlowSample(&data, true); err == nil {
+			if flowSample, err := decodeFlowSample(&data, true, depth); err == nil {
 				s.FlowSamples = append(s.FlowSamples, flowSample)
 			} else {
 				return err
@@ -343,6 +373,10 @@ func (s *SFlowDatagram) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback)
 		default:
 			return fmt.Errorf("Unsupported SFlow sample type %d", sampleType)
 		}
+
+		// the next sample starts where this one's length says, not where
+		// its last record ended
+		sflowSkipDeclared(&data, sampleStart)
 	}
 	return nil
 }
@@ -371,66 +405,66 @@ type SFlowFlowSample struct {
 // the bit fields to encode the Enterprise ID and the
 // Flow record format: type 1
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  sample length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |          int sample sequence number           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |id type |       src id index value             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               int sampling rate               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                int sample pool                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    int drops                  |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                 int input ifIndex             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                int output ifIndex             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               int number of records           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                   flow records                /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  sample length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |          int sample sequence number           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |id type |       src id index value             |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               int sampling rate               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                int sample pool                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    int drops                  |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                 int input ifIndex             |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                int output ifIndex             |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               int number of records           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /                   flow records                /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 // Flow samples have the following structure.
 // Flow record format: type 3
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  sample length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |          int sample sequence number           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               int src id type                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |             int src id index value            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               int sampling rate               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                int sample pool                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    int drops                  |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |           int input interface format          |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |           int input interface value           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |           int output interface format         |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |           int output interface value          |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               int number of records           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                   flow records                /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  sample length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |          int sample sequence number           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               int src id type                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |             int src id index value            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               int sampling rate               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                int sample pool                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    int drops                  |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |           int input interface format          |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |           int input interface value           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |           int output interface format         |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |           int output interface value          |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               int number of records           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /                   flow records                /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowFlowDataFormat uint32
 
@@ -448,14 +482,78 @@ func (fs SFlowFlowSample) GetType() SFlowSampleType {
 	return SFlowTypeFlowSample
 }
 
-func skipRecord(data *[]byte) {
-	recordLength := int(binary.BigEndian.Uint32((*data)[4:]))
-	*data = (*data)[(recordLength+((4-recordLength)%4))+8:]
+// sflowNeed returns an error when fewer than n bytes remain in data. Every
+// count and length in an sFlow datagram is attacker-controlled, so each
+// fixed-size read is bounded before it happens.
+func sflowNeed(data *[]byte, n int, what string) error {
+	if len(*data) < n {
+		return fmt.Errorf("SFlow %s truncated: need %d bytes, have %d", what, n, len(*data))
+	}
+	return nil
 }
 
-func decodeFlowSample(data *[]byte, expanded bool) (SFlowFlowSample, error) {
+// sflowPadded returns n rounded up to a 4-byte boundary, or an error when n
+// (or its padded size) exceeds the bytes remaining.
+func sflowPadded(data *[]byte, n uint32, what string) (int, error) {
+	if n > uint32(len(*data)) {
+		return 0, fmt.Errorf("SFlow %s length %d exceeds remaining %d bytes", what, n, len(*data))
+	}
+	padded := int(n)
+	if n%4 != 0 {
+		padded += int(4 - n%4)
+	}
+	if padded > len(*data) {
+		return 0, fmt.Errorf("SFlow %s padded length %d exceeds remaining %d bytes", what, padded, len(*data))
+	}
+	return padded, nil
+}
+
+// sflowOpaqueHeaderLen is the size of the format and length words in front
+// of every sample and record.
+const sflowOpaqueHeaderLen = 8
+
+// sflowSkipDeclared moves data from where the decoder of the sample or
+// record at start stopped to the end that its length word declares, when
+// that end lies further on and inside the datagram. Decoding goes by
+// content because real agents declare lengths that disagree with it, so a
+// length that is shorter than what was consumed, or runs past the
+// datagram, leaves the cursor where the decoder left it.
+//
+//	start: | format | length |  content decoded  | padding | next ...
+//	                                             ^ data    ^ 8 + length
+func sflowSkipDeclared(data *[]byte, start []byte) {
+	if len(start) < sflowOpaqueHeaderLen {
+		return
+	}
+	end := uint64(sflowOpaqueHeaderLen) + uint64(binary.BigEndian.Uint32(start[4:8]))
+	consumed := uint64(len(start) - len(*data))
+	if end <= consumed || end > uint64(len(start)) {
+		return
+	}
+
+	*data = start[end:]
+}
+
+func skipRecord(data *[]byte) {
+	if len(*data) < 8 {
+		*data = (*data)[:0]
+		return
+	}
+	recordLength := int(binary.BigEndian.Uint32((*data)[4:]))
+	skip := (recordLength + ((4 - recordLength) % 4)) + 8
+	if skip < 0 || skip > len(*data) {
+		*data = (*data)[:0]
+		return
+	}
+	*data = (*data)[skip:]
+}
+
+func decodeFlowSample(data *[]byte, expanded bool, depth int) (SFlowFlowSample, error) {
 	s := SFlowFlowSample{}
 	var sdf SFlowDataFormat
+	if err := sflowNeed(data, 4, "FlowSample"); err != nil {
+		return SFlowFlowSample{}, err
+	}
 	*data, sdf = (*data)[4:], SFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	var sdc SFlowDataSource
 
@@ -530,8 +628,12 @@ func decodeFlowSample(data *[]byte, expanded bool) (SFlowFlowSample, error) {
 	*data, s.RecordCount = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 
 	for i := uint32(0); i < s.RecordCount; i++ {
+		if err := sflowNeed(data, 4, "flow record header"); err != nil {
+			return s, err
+		}
 		rdf := SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 		enterpriseID, flowRecordType := rdf.decode()
+		recordStart := *data
 
 		// Try to decode when EnterpriseID is 0 signaling
 		// default sflow structs are used according specification
@@ -539,7 +641,7 @@ func decodeFlowSample(data *[]byte, expanded bool) (SFlowFlowSample, error) {
 		if enterpriseID == 0 {
 			switch flowRecordType {
 			case SFlowTypeRawPacketFlow:
-				if record, err := decodeRawPacketFlowRecord(data); err == nil {
+				if record, err := decodeRawPacketFlowRecord(data, depth); err == nil {
 					s.Records = append(s.Records, record)
 				} else {
 					return s, err
@@ -674,6 +776,9 @@ func decodeFlowSample(data *[]byte, expanded bool) (SFlowFlowSample, error) {
 		} else {
 			skipRecord(data)
 		}
+
+		// the next record starts where this one's length says
+		sflowSkipDeclared(data, recordStart)
 	}
 	return s, nil
 }
@@ -697,17 +802,19 @@ type SFlowCounterSample struct {
 
 // Counter samples have the following structure:
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |          int sample sequence number           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |id type |       src id index value             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               int number of records           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                counter records                /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+// SFlowCounterDataFormat
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |          int sample sequence number           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |id type |       src id index value             |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               int number of records           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /                counter records                /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowCounterDataFormat uint32
 
@@ -782,6 +889,13 @@ func decodeCounterSample(data *[]byte, expanded bool) (SFlowCounterSample, error
 	var sdce SFlowDataSourceExpanded
 	var sdf SFlowDataFormat
 
+	need := 20
+	if expanded {
+		need = 24
+	}
+	if err := sflowNeed(data, need, "counter sample header"); err != nil {
+		return SFlowCounterSample{}, err
+	}
 	*data, sdf = (*data)[4:], SFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	s.EnterpriseID, s.Format = sdf.decode()
 	*data, s.SampleLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -796,8 +910,12 @@ func decodeCounterSample(data *[]byte, expanded bool) (SFlowCounterSample, error
 	*data, s.RecordCount = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 
 	for i := uint32(0); i < s.RecordCount; i++ {
+		if err := sflowNeed(data, 4, "counter record header"); err != nil {
+			return s, err
+		}
 		cdf := SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 		_, counterRecordType := cdf.decode()
+		recordStart := *data
 		switch counterRecordType {
 		case SFlowTypeGenericInterfaceCounters:
 			if record, err := decodeGenericInterfaceCounters(data); err == nil {
@@ -862,6 +980,9 @@ func decodeCounterSample(data *[]byte, expanded bool) (SFlowCounterSample, error
 		default:
 			return s, fmt.Errorf("Invalid counter record type: %d", counterRecordType)
 		}
+
+		// the next record starts where this one's length says
+		sflowSkipDeclared(data, recordStart)
 	}
 	return s, nil
 }
@@ -973,7 +1094,9 @@ func (rt SFlowFlowRecordType) String() string {
 //
 // The raw packet header is sent back into gopacket for
 // decoding, and the resulting gopackt.Packet is stored
-// in the Header member
+// in the Header member. Sampled sFlow datagrams are decoded
+// up to maxSampledSFlowDepth levels deep; past that, the
+// datagram is the gopacket.Payload of Header.
 type SFlowRawPacketFlowRecord struct {
 	SFlowBaseFlowRecord
 	HeaderProtocol SFlowRawHeaderProtocol
@@ -984,25 +1107,25 @@ type SFlowRawPacketFlowRecord struct {
 }
 
 // Raw packet record types have the following structure:
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                 Header Protocol               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                 Frame Length                  |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                 Payload Removed               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                 Header Length                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  \                     Header                    \
-//  \                                               \
-//  \                                               \
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  record length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                 Header Protocol               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                 Frame Length                  |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                 Payload Removed               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                 Header Length                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  \                     Header                    \
+//	  \                                               \
+//	  \                                               \
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowRawHeaderProtocol uint32
 
@@ -1057,11 +1180,48 @@ func (sfhp SFlowRawHeaderProtocol) String() string {
 	return "UNKNOWN"
 }
 
-func decodeRawPacketFlowRecord(data *[]byte) (SFlowRawPacketFlowRecord, error) {
+// sflowHeaderDecoder decodes the sampled packet of a raw packet record. It
+// wraps the PacketBuilder of that decode so that every decoder in the chain
+// sees it, which is how decodeSFlow can tell that it is being handed a
+// sampled sFlow datagram, and how deep. Past maxSampledSFlowDepth such a
+// datagram is not decoded: each raw packet record starts a fresh decode on a
+// copy of its sampled packet, so a datagram that samples sFlow traffic would
+// otherwise nest as deep, and hold as many copies, as the packet bytes dictate.
+type sflowHeaderDecoder struct {
+	gopacket.PacketBuilder
+	next gopacket.Decoder
+	// depth is 1 for the packet sampled by a datagram, 2 for one sampled by
+	// a datagram in that packet, and so on.
+	depth int
+}
+
+// maxSampledSFlowDepth is how many levels of sampled sFlow datagrams are
+// decoded. Real agents sample sFlow traffic at most a level or two deep.
+const maxSampledSFlowDepth = 4
+
+func (d *sflowHeaderDecoder) Decode(data []byte, p gopacket.PacketBuilder) error {
+	d.PacketBuilder = p
+	return d.next.Decode(data, d)
+}
+
+// NextDecoder re-wraps the next decoder so that it, too, is called with the
+// sflowHeaderDecoder as its PacketBuilder.
+func (d *sflowHeaderDecoder) NextDecoder(next gopacket.Decoder) error {
+	if next == nil {
+		return d.PacketBuilder.NextDecoder(nil)
+	}
+	d.next = next
+	return d.PacketBuilder.NextDecoder(d)
+}
+
+func decodeRawPacketFlowRecord(data *[]byte, depth int) (SFlowRawPacketFlowRecord, error) {
 	rec := SFlowRawPacketFlowRecord{}
 	header := []byte{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 24, "RawPacketFlowRecord"); err != nil {
+		return SFlowRawPacketFlowRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -1069,9 +1229,12 @@ func decodeRawPacketFlowRecord(data *[]byte) (SFlowRawPacketFlowRecord, error) {
 	*data, rec.FrameLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, rec.PayloadRemoved = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, rec.HeaderLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	headerLenWithPadding := int(rec.HeaderLength + ((4 - rec.HeaderLength) % 4))
+	headerLenWithPadding, err := sflowPadded(data, rec.HeaderLength, "raw packet header")
+	if err != nil {
+		return SFlowRawPacketFlowRecord{}, err
+	}
 	*data, header = (*data)[headerLenWithPadding:], (*data)[:headerLenWithPadding]
-	rec.Header = gopacket.NewPacket(header, LayerTypeEthernet, gopacket.Default)
+	rec.Header = gopacket.NewPacket(header, &sflowHeaderDecoder{next: LayerTypeEthernet, depth: depth + 1}, gopacket.Default)
 	return rec, nil
 }
 
@@ -1088,26 +1251,29 @@ type SFlowExtendedSwitchFlowRecord struct {
 }
 
 // Extended switch records have the following structure:
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   Incoming VLAN               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Incoming VLAN Priority         |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   Outgoing VLAN               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Outgoing VLAN Priority         |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  record length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   Incoming VLAN               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                Incoming VLAN Priority         |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   Outgoing VLAN               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                Outgoing VLAN Priority         |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 func decodeExtendedSwitchFlowRecord(data *[]byte) (SFlowExtendedSwitchFlowRecord, error) {
 	es := SFlowExtendedSwitchFlowRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 24, "ExtendedSwitchFlowRecord"); err != nil {
+		return SFlowExtendedSwitchFlowRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	es.EnterpriseID, es.Format = fdf.decode()
 	*data, es.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -1129,32 +1295,38 @@ type SFlowExtendedRouterFlowRecord struct {
 }
 
 // Extended router records have the following structure:
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |   IP version of next hop router (1=v4|2=v6)   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /     Next Hop address (v4=4byte|v6=16byte)     /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |              Next Hop Source Mask             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |              Next Hop Destination Mask        |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  record length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |   IP version of next hop router (1=v4|2=v6)   |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /     Next Hop address (v4=4byte|v6=16byte)     /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |              Next Hop Source Mask             |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |              Next Hop Destination Mask        |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 func decodeExtendedRouterFlowRecord(data *[]byte) (SFlowExtendedRouterFlowRecord, error) {
 	er := SFlowExtendedRouterFlowRecord{}
 	var fdf SFlowFlowDataFormat
 	var extendedRouterAddressType SFlowIPType
 
+	if err := sflowNeed(data, 12, "ExtendedRouterFlowRecord"); err != nil {
+		return SFlowExtendedRouterFlowRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	er.EnterpriseID, er.Format = fdf.decode()
 	*data, er.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, extendedRouterAddressType = (*data)[4:], SFlowIPType(binary.BigEndian.Uint32((*data)[:4]))
+	if err := sflowNeed(data, extendedRouterAddressType.Length()+8, "extended router next hop"); err != nil {
+		return SFlowExtendedRouterFlowRecord{}, err
+	}
 	*data, er.NextHop = (*data)[extendedRouterAddressType.Length():], (*data)[:extendedRouterAddressType.Length()]
 	*data, er.NextHopSourceMask = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, er.NextHopDestinationMask = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -1168,56 +1340,56 @@ func decodeExtendedRouterFlowRecord(data *[]byte) (SFlowExtendedRouterFlowRecord
 // traffic is being sent from / received by various BGP peers.
 
 // Extended gateway records have the following structure:
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |   IP version of next hop router (1=v4|2=v6)   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /     Next Hop address (v4=4byte|v6=16byte)     /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                       AS                      |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  Source AS                    |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    Peer AS                    |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  AS Path Count                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                AS Path / Sequence             /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                   Communities                 /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    Local Pref                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  record length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |   IP version of next hop router (1=v4|2=v6)   |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /     Next Hop address (v4=4byte|v6=16byte)     /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                       AS                      |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  Source AS                    |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    Peer AS                    |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  AS Path Count                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /                AS Path / Sequence             /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /                   Communities                 /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    Local Pref                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 // AS Path / Sequence:
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |     AS Source Type (Path=1 / Sequence=2)      |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |              Path / Sequence length           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /              Path / Sequence Members          /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |     AS Source Type (Path=1 / Sequence=2)      |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |              Path / Sequence length           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /              Path / Sequence Members          /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 // Communities:
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                communitiy length              |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /              communitiy Members               /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                communitiy length              |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /              communitiy Members               /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowExtendedGatewayFlowRecord struct {
 	SFlowBaseFlowRecord
@@ -1266,15 +1438,26 @@ func (asd SFlowASDestination) String() string {
 	}
 }
 
-func (ad *SFlowASDestination) decodePath(data *[]byte) {
+func (ad *SFlowASDestination) decodePath(data *[]byte) error {
+	if err := sflowNeed(data, 8, "Path"); err != nil {
+		return err
+	}
 	*data, ad.Type = (*data)[4:], SFlowASPathType(binary.BigEndian.Uint32((*data)[:4]))
 	*data, ad.Count = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
+	// ad.Count is an attacker-controlled 32-bit field and each member that
+	// follows is 4 bytes on the wire. Reject any count that cannot be backed
+	// by the bytes actually remaining, otherwise make([]uint32, ad.Count) lets
+	// a tiny datagram drive an arbitrarily large allocation (CWE-770).
+	if ad.Count > uint32(len(*data)/4) {
+		return fmt.Errorf("SFlow AS path member count %d exceeds remaining buffer", ad.Count)
+	}
 	ad.Members = make([]uint32, ad.Count)
 	for i := uint32(0); i < ad.Count; i++ {
 		var member uint32
 		*data, member = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 		ad.Members[i] = member
 	}
+	return nil
 }
 
 func decodeExtendedGatewayFlowRecord(data *[]byte) (SFlowExtendedGatewayFlowRecord, error) {
@@ -1284,10 +1467,16 @@ func decodeExtendedGatewayFlowRecord(data *[]byte) (SFlowExtendedGatewayFlowReco
 	var communitiesLength uint32
 	var community uint32
 
+	if err := sflowNeed(data, 12, "ExtendedGatewayFlowRecord"); err != nil {
+		return SFlowExtendedGatewayFlowRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	eg.EnterpriseID, eg.Format = fdf.decode()
 	*data, eg.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, extendedGatewayAddressType = (*data)[4:], SFlowIPType(binary.BigEndian.Uint32((*data)[:4]))
+	if err := sflowNeed(data, extendedGatewayAddressType.Length()+16, "extended gateway header"); err != nil {
+		return SFlowExtendedGatewayFlowRecord{}, err
+	}
 	*data, eg.NextHop = (*data)[extendedGatewayAddressType.Length():], (*data)[:extendedGatewayAddressType.Length()]
 	*data, eg.AS = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, eg.SourceAS = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -1295,14 +1484,30 @@ func decodeExtendedGatewayFlowRecord(data *[]byte) (SFlowExtendedGatewayFlowReco
 	*data, eg.ASPathCount = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	for i := uint32(0); i < eg.ASPathCount; i++ {
 		asPath := SFlowASDestination{}
-		asPath.decodePath(data)
+		if err := asPath.decodePath(data); err != nil {
+			return eg, err
+		}
 		eg.ASPath = append(eg.ASPath, asPath)
 	}
+	if err := sflowNeed(data, 4, "extended gateway communities"); err != nil {
+		return SFlowExtendedGatewayFlowRecord{}, err
+	}
 	*data, communitiesLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
+	// communitiesLength is an attacker-controlled 32-bit field and each
+	// community that follows is 4 bytes on the wire. Reject any count that
+	// cannot be backed by the bytes actually remaining, otherwise
+	// make([]uint32, communitiesLength) lets a tiny datagram drive an
+	// arbitrarily large allocation (CWE-770).
+	if communitiesLength > uint32(len(*data)/4) {
+		return eg, fmt.Errorf("SFlow community count %d exceeds remaining buffer", communitiesLength)
+	}
 	eg.Communities = make([]uint32, communitiesLength)
 	for j := uint32(0); j < communitiesLength; j++ {
 		*data, community = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 		eg.Communities[j] = community
+	}
+	if err := sflowNeed(data, 4, "extended gateway local pref"); err != nil {
+		return SFlowExtendedGatewayFlowRecord{}, err
 	}
 	*data, eg.LocalPref = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	return eg, nil
@@ -1311,19 +1516,19 @@ func decodeExtendedGatewayFlowRecord(data *[]byte) (SFlowExtendedGatewayFlowReco
 // **************************************************
 //  Extended URL Flow Record
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   direction                   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                      URL                      |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                      Host                     |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  record length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   direction                   |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                      URL                      |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                      Host                     |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowURLDirection uint32
 
@@ -1360,16 +1565,28 @@ func decodeExtendedURLRecord(data *[]byte) (SFlowExtendedURLRecord, error) {
 	var urlBytes []byte
 	var hostBytes []byte
 
+	if err := sflowNeed(data, 16, "ExtendedURLRecord"); err != nil {
+		return SFlowExtendedURLRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	eur.EnterpriseID, eur.Format = fdf.decode()
 	*data, eur.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, eur.Direction = (*data)[4:], SFlowURLDirection(binary.BigEndian.Uint32((*data)[:4]))
 	*data, urlLen = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	urlLenWithPad = int(urlLen + ((4 - urlLen) % 4))
+	urlLenWithPad, err := sflowPadded(data, urlLen, "URL")
+	if err != nil {
+		return SFlowExtendedURLRecord{}, err
+	}
 	*data, urlBytes = (*data)[urlLenWithPad:], (*data)[:urlLenWithPad]
 	eur.URL = string(urlBytes[:urlLen])
+	if err := sflowNeed(data, 4, "URL host length"); err != nil {
+		return SFlowExtendedURLRecord{}, err
+	}
 	*data, hostLen = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	hostLenWithPad = int(hostLen + ((4 - hostLen) % 4))
+	hostLenWithPad, err = sflowPadded(data, hostLen, "URL host")
+	if err != nil {
+		return SFlowExtendedURLRecord{}, err
+	}
 	*data, hostBytes = (*data)[hostLenWithPad:], (*data)[:hostLenWithPad]
 	eur.Host = string(hostBytes[:hostLen])
 	return eur, nil
@@ -1378,21 +1595,21 @@ func decodeExtendedURLRecord(data *[]byte) (SFlowExtendedURLRecord, error) {
 // **************************************************
 //  Extended User Flow Record
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Source Character Set           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                 Source User Id                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |              Destination Character Set        |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               Destination User ID             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  record length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                Source Character Set           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                 Source User Id                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |              Destination Character Set        |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               Destination User ID             |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowExtendedUserFlow struct {
 	SFlowBaseFlowRecord
@@ -1676,17 +1893,29 @@ func decodeExtendedUserFlow(data *[]byte) (SFlowExtendedUserFlow, error) {
 	var dstUserLenWithPad int
 	var dstUserBytes []byte
 
+	if err := sflowNeed(data, 16, "ExtendedUserFlow"); err != nil {
+		return SFlowExtendedUserFlow{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	eu.EnterpriseID, eu.Format = fdf.decode()
 	*data, eu.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, eu.SourceCharSet = (*data)[4:], SFlowCharSet(binary.BigEndian.Uint32((*data)[:4]))
 	*data, srcUserLen = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	srcUserLenWithPad = int(srcUserLen + ((4 - srcUserLen) % 4))
+	srcUserLenWithPad, err := sflowPadded(data, srcUserLen, "source user")
+	if err != nil {
+		return SFlowExtendedUserFlow{}, err
+	}
 	*data, srcUserBytes = (*data)[srcUserLenWithPad:], (*data)[:srcUserLenWithPad]
 	eu.SourceUserID = string(srcUserBytes[:srcUserLen])
+	if err := sflowNeed(data, 8, "destination user"); err != nil {
+		return SFlowExtendedUserFlow{}, err
+	}
 	*data, eu.DestinationCharSet = (*data)[4:], SFlowCharSet(binary.BigEndian.Uint32((*data)[:4]))
 	*data, dstUserLen = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	dstUserLenWithPad = int(dstUserLen + ((4 - dstUserLen) % 4))
+	dstUserLenWithPad, err = sflowPadded(data, dstUserLen, "destination user")
+	if err != nil {
+		return SFlowExtendedUserFlow{}, err
+	}
 	*data, dstUserBytes = (*data)[dstUserLenWithPad:], (*data)[:dstUserLenWithPad]
 	eu.DestinationUserID = string(dstUserBytes[:dstUserLen])
 	return eu, nil
@@ -1696,24 +1925,26 @@ func decodeExtendedUserFlow(data *[]byte) (SFlowExtendedUserFlow, error) {
 //  Packet IP version 4 Record
 // **************************************************
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                     Length                    |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    Protocol                   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  Source IPv4                  |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Destination IPv4               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   Source Port                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Destionation Port              |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   TCP Flags                   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                      TOS                      |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+// SFlowIpv4Record
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                     Length                    |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                    Protocol                   |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  Source IPv4                  |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                Destination IPv4               |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                   Source Port                 |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                Destionation Port              |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                   TCP Flags                   |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                      TOS                      |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowIpv4Record struct {
 	// The length of the IP packet excluding ower layer encapsulations
 	Length uint32
@@ -1736,6 +1967,9 @@ type SFlowIpv4Record struct {
 func decodeSFlowIpv4Record(data *[]byte) (SFlowIpv4Record, error) {
 	si := SFlowIpv4Record{}
 
+	if err := sflowNeed(data, 32, "SFlowIpv4Record"); err != nil {
+		return SFlowIpv4Record{}, err
+	}
 	*data, si.Length = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, si.Protocol = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, si.IPSrc = (*data)[4:], net.IP((*data)[:4])
@@ -1749,27 +1983,29 @@ func decodeSFlowIpv4Record(data *[]byte) (SFlowIpv4Record, error) {
 }
 
 // **************************************************
-//  Packet IP version 6 Record
+//
+//	Packet IP version 6 Record
+//
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                     Length                    |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    Protocol                   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  Source IPv4                  |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Destination IPv4               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   Source Port                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Destionation Port              |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   TCP Flags                   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    Priority                   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                     Length                    |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                    Protocol                   |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  Source IPv4                  |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                Destination IPv4               |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                   Source Port                 |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                Destionation Port              |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                   TCP Flags                   |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                    Priority                   |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowIpv6Record struct {
 	// The length of the IP packet excluding ower layer encapsulations
 	Length uint32
@@ -1792,6 +2028,9 @@ type SFlowIpv6Record struct {
 func decodeSFlowIpv6Record(data *[]byte) (SFlowIpv6Record, error) {
 	si := SFlowIpv6Record{}
 
+	if err := sflowNeed(data, 56, "SFlowIpv6Record"); err != nil {
+		return SFlowIpv6Record{}, err
+	}
 	*data, si.Length = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, si.Protocol = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
 	*data, si.IPSrc = (*data)[16:], net.IP((*data)[:16])
@@ -1805,18 +2044,20 @@ func decodeSFlowIpv6Record(data *[]byte) (SFlowIpv6Record, error) {
 }
 
 // **************************************************
-//  Extended IPv4 Tunnel Egress
+//
+//	Extended IPv4 Tunnel Egress
+//
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /           Packet IP version 4 Record          /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	/           Packet IP version 4 Record          /
+//	/                                               /
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedIpv4TunnelEgressRecord struct {
 	SFlowBaseFlowRecord
 	SFlowIpv4Record SFlowIpv4Record
@@ -1826,27 +2067,36 @@ func decodeExtendedIpv4TunnelEgress(data *[]byte) (SFlowExtendedIpv4TunnelEgress
 	rec := SFlowExtendedIpv4TunnelEgressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 8, "ExtendedIpv4TunnelEgress"); err != nil {
+		return SFlowExtendedIpv4TunnelEgressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	rec.SFlowIpv4Record, _ = decodeSFlowIpv4Record(data)
+	var err error
+	rec.SFlowIpv4Record, err = decodeSFlowIpv4Record(data)
+	if err != nil {
+		return SFlowExtendedIpv4TunnelEgressRecord{}, err
+	}
 
 	return rec, nil
 }
 
 // **************************************************
-//  Extended IPv4 Tunnel Ingress
+//
+//	Extended IPv4 Tunnel Ingress
+//
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /           Packet IP version 4 Record          /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	/           Packet IP version 4 Record          /
+//	/                                               /
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedIpv4TunnelIngressRecord struct {
 	SFlowBaseFlowRecord
 	SFlowIpv4Record SFlowIpv4Record
@@ -1856,27 +2106,36 @@ func decodeExtendedIpv4TunnelIngress(data *[]byte) (SFlowExtendedIpv4TunnelIngre
 	rec := SFlowExtendedIpv4TunnelIngressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 8, "ExtendedIpv4TunnelIngress"); err != nil {
+		return SFlowExtendedIpv4TunnelIngressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	rec.SFlowIpv4Record, _ = decodeSFlowIpv4Record(data)
+	var err error
+	rec.SFlowIpv4Record, err = decodeSFlowIpv4Record(data)
+	if err != nil {
+		return SFlowExtendedIpv4TunnelIngressRecord{}, err
+	}
 
 	return rec, nil
 }
 
 // **************************************************
-//  Extended IPv6 Tunnel Egress
+//
+//	Extended IPv6 Tunnel Egress
+//
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /           Packet IP version 6 Record          /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	/           Packet IP version 6 Record          /
+//	/                                               /
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedIpv6TunnelEgressRecord struct {
 	SFlowBaseFlowRecord
 	SFlowIpv6Record
@@ -1886,27 +2145,36 @@ func decodeExtendedIpv6TunnelEgress(data *[]byte) (SFlowExtendedIpv6TunnelEgress
 	rec := SFlowExtendedIpv6TunnelEgressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 8, "ExtendedIpv6TunnelEgress"); err != nil {
+		return SFlowExtendedIpv6TunnelEgressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	rec.SFlowIpv6Record, _ = decodeSFlowIpv6Record(data)
+	var err error
+	rec.SFlowIpv6Record, err = decodeSFlowIpv6Record(data)
+	if err != nil {
+		return SFlowExtendedIpv6TunnelEgressRecord{}, err
+	}
 
 	return rec, nil
 }
 
 // **************************************************
-//  Extended IPv6 Tunnel Ingress
+//
+//	Extended IPv6 Tunnel Ingress
+//
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /           Packet IP version 6 Record          /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	/           Packet IP version 6 Record          /
+//	/                                               /
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedIpv6TunnelIngressRecord struct {
 	SFlowBaseFlowRecord
 	SFlowIpv6Record
@@ -1916,26 +2184,35 @@ func decodeExtendedIpv6TunnelIngress(data *[]byte) (SFlowExtendedIpv6TunnelIngre
 	rec := SFlowExtendedIpv6TunnelIngressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 8, "ExtendedIpv6TunnelIngress"); err != nil {
+		return SFlowExtendedIpv6TunnelIngressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	rec.SFlowIpv6Record, _ = decodeSFlowIpv6Record(data)
+	var err error
+	rec.SFlowIpv6Record, err = decodeSFlowIpv6Record(data)
+	if err != nil {
+		return SFlowExtendedIpv6TunnelIngressRecord{}, err
+	}
 
 	return rec, nil
 }
 
 // **************************************************
-//  Extended Decapsulate Egress
+//
+//	Extended Decapsulate Egress
+//
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               Inner Header Offset             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|               Inner Header Offset             |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedDecapsulateEgressRecord struct {
 	SFlowBaseFlowRecord
 	InnerHeaderOffset uint32
@@ -1945,6 +2222,9 @@ func decodeExtendedDecapsulateEgress(data *[]byte) (SFlowExtendedDecapsulateEgre
 	rec := SFlowExtendedDecapsulateEgressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 12, "ExtendedDecapsulateEgress"); err != nil {
+		return SFlowExtendedDecapsulateEgressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -1954,17 +2234,21 @@ func decodeExtendedDecapsulateEgress(data *[]byte) (SFlowExtendedDecapsulateEgre
 }
 
 // **************************************************
-//  Extended Decapsulate Ingress
+//
+//	Extended Decapsulate Ingress
+//
 // **************************************************
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               Inner Header Offset             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+// SFlowExtendedDecapsulateIngressRecord
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|               Inner Header Offset             |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedDecapsulateIngressRecord struct {
 	SFlowBaseFlowRecord
 	InnerHeaderOffset uint32
@@ -1974,6 +2258,9 @@ func decodeExtendedDecapsulateIngress(data *[]byte) (SFlowExtendedDecapsulateIng
 	rec := SFlowExtendedDecapsulateIngressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 12, "ExtendedDecapsulateIngress"); err != nil {
+		return SFlowExtendedDecapsulateIngressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -1983,17 +2270,21 @@ func decodeExtendedDecapsulateIngress(data *[]byte) (SFlowExtendedDecapsulateIng
 }
 
 // **************************************************
-//  Extended VNI Egress
+//
+//	Extended VNI Egress
+//
 // **************************************************
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                       VNI                     |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+// SFlowExtendedVniEgressRecord
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                       VNI                     |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedVniEgressRecord struct {
 	SFlowBaseFlowRecord
 	VNI uint32
@@ -2003,6 +2294,9 @@ func decodeExtendedVniEgress(data *[]byte) (SFlowExtendedVniEgressRecord, error)
 	rec := SFlowExtendedVniEgressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 12, "ExtendedVniEgress"); err != nil {
+		return SFlowExtendedVniEgressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2012,17 +2306,21 @@ func decodeExtendedVniEgress(data *[]byte) (SFlowExtendedVniEgressRecord, error)
 }
 
 // **************************************************
-//  Extended VNI Ingress
+//
+//	Extended VNI Ingress
+//
 // **************************************************
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                       VNI                     |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+// SFlowExtendedVniIngressRecord
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  record length                |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                       VNI                     |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowExtendedVniIngressRecord struct {
 	SFlowBaseFlowRecord
 	VNI uint32
@@ -2032,6 +2330,9 @@ func decodeExtendedVniIngress(data *[]byte) (SFlowExtendedVniIngressRecord, erro
 	rec := SFlowExtendedVniIngressRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 12, "ExtendedVniIngress"); err != nil {
+		return SFlowExtendedVniIngressRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	rec.EnterpriseID, rec.Format = fdf.decode()
 	*data, rec.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2044,16 +2345,17 @@ func decodeExtendedVniIngress(data *[]byte) (SFlowExtendedVniIngressRecord, erro
 //  Counter Record
 // **************************************************
 
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  counter length               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                   counter data                /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-
+// SFlowBaseCounterRecord
+//
+//	0                      15                      31
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|      20 bit Interprise (0)     |12 bit format |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                  counter length               |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	|                   counter data                |
+//	|                                               |
+//	+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 type SFlowBaseCounterRecord struct {
 	EnterpriseID   SFlowEnterpriseID
 	Format         SFlowCounterRecordType
@@ -2092,53 +2394,53 @@ func (bcr SFlowBaseCounterRecord) GetType() SFlowCounterRecordType {
 // **************************************************
 //  Counter Record
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  counter length               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    IfIndex                    |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    IfType                     |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   IfSpeed                     |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   IfDirection                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    IfStatus                   |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   IFInOctets                  |
-//  |                                               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   IfInUcastPkts               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  IfInMulticastPkts            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  IfInBroadcastPkts            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    IfInDiscards               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    InInErrors                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  IfInUnknownProtos            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   IfOutOctets                 |
-//  |                                               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   IfOutUcastPkts              |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  IfOutMulticastPkts           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  IfOutBroadcastPkts           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   IfOutDiscards               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    IfOUtErrors                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                 IfPromiscouousMode            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  counter length               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    IfIndex                    |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    IfType                     |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   IfSpeed                     |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   IfDirection                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    IfStatus                   |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   IFInOctets                  |
+//	  |                                               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   IfInUcastPkts               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  IfInMulticastPkts            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  IfInBroadcastPkts            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    IfInDiscards               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    InInErrors                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  IfInUnknownProtos            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   IfOutOctets                 |
+//	  |                                               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   IfOutUcastPkts              |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  IfOutMulticastPkts           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  IfOutBroadcastPkts           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   IfOutDiscards               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    IfOUtErrors                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                 IfPromiscouousMode            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowGenericInterfaceCounters struct {
 	SFlowBaseCounterRecord
@@ -2167,6 +2469,9 @@ func decodeGenericInterfaceCounters(data *[]byte) (SFlowGenericInterfaceCounters
 	gic := SFlowGenericInterfaceCounters{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 96, "GenericInterfaceCounters"); err != nil {
+		return SFlowGenericInterfaceCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	gic.EnterpriseID, gic.Format = cdf.decode()
 	*data, gic.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2195,16 +2500,16 @@ func decodeGenericInterfaceCounters(data *[]byte) (SFlowGenericInterfaceCounters
 // **************************************************
 //  Counter Record
 // **************************************************
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  counter length               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  /                   counter data                /
-//  /                                               /
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  counter length               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  /                   counter data                /
+//	  /                                               /
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowEthernetCounters struct {
 	SFlowBaseCounterRecord
@@ -2227,6 +2532,9 @@ func decodeEthernetCounters(data *[]byte) (SFlowEthernetCounters, error) {
 	ec := SFlowEthernetCounters{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 4, "EthernetCounters"); err != nil {
+		return SFlowEthernetCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	ec.EnterpriseID, ec.Format = cdf.decode()
 	if len(*data) < 4 {
@@ -2304,6 +2612,9 @@ func decodeVLANCounters(data *[]byte) (SFlowVLANCounters, error) {
 	vc := SFlowVLANCounters{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 36, "VLANCounters"); err != nil {
+		return SFlowVLANCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	vc.EnterpriseID, vc.Format = cdf.decode()
 	vc.EnterpriseID, vc.Format = cdf.decode()
@@ -2317,12 +2628,12 @@ func decodeVLANCounters(data *[]byte) (SFlowVLANCounters, error) {
 	return vc, nil
 }
 
-//SFLLACPportState  :  SFlow LACP Port State (All(4) - 32 bit)
+// SFLLACPportState  :  SFlow LACP Port State (All(4) - 32 bit)
 type SFLLACPPortState struct {
 	PortStateAll uint32
 }
 
-//LACPcounters  :  LACP SFlow Counters  ( 64 Bytes )
+// LACPcounters  :  LACP SFlow Counters  ( 64 Bytes )
 type SFlowLACPCounters struct {
 	SFlowBaseCounterRecord
 	ActorSystemID        net.HardwareAddr
@@ -2343,6 +2654,9 @@ func decodeLACPCounters(data *[]byte) (SFlowLACPCounters, error) {
 	la := SFlowLACPCounters{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 64, "LACPCounters"); err != nil {
+		return SFlowLACPCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	la.EnterpriseID, la.Format = cdf.decode()
 	*data, la.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2368,22 +2682,23 @@ func decodeLACPCounters(data *[]byte) (SFlowLACPCounters, error) {
 // **************************************************
 //  Processor Counter Record
 // **************************************************
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  counter length               |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    FiveSecCpu                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    OneMinCpu                  |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    GiveMinCpu                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                   TotalMemory                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                    FreeMemory                 |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  counter length               |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    FiveSecCpu                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    OneMinCpu                  |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    GiveMinCpu                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                   TotalMemory                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                    FreeMemory                 |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 type SFlowProcessorCounters struct {
 	SFlowBaseCounterRecord
@@ -2399,6 +2714,9 @@ func decodeProcessorCounters(data *[]byte) (SFlowProcessorCounters, error) {
 	var cdf SFlowCounterDataFormat
 	var high32, low32 uint32
 
+	if err := sflowNeed(data, 36, "ProcessorCounters"); err != nil {
+		return SFlowProcessorCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	pc.EnterpriseID, pc.Format = cdf.decode()
 	*data, pc.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2428,24 +2746,27 @@ type SFlowEthernetFrameFlowRecord struct {
 }
 
 // Ethernet frame flow records have the following structure:
-
-//  0                      15                      31
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |      20 bit Interprise (0)     |12 bit format |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                  record length                |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |                Source Mac Address             |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |             Destination Mac Address           |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
-//  |               Ethernet Packet Type            |
-//  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//
+//	  0                      15                      31
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |      20 bit Interprise (0)     |12 bit format |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                  record length                |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |                Source Mac Address             |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |             Destination Mac Address           |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
+//	  |               Ethernet Packet Type            |
+//	  +--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+--+
 
 func decodeEthernetFrameFlowRecord(data *[]byte) (SFlowEthernetFrameFlowRecord, error) {
 	es := SFlowEthernetFrameFlowRecord{}
 	var fdf SFlowFlowDataFormat
 
+	if err := sflowNeed(data, 32, "EthernetFrameFlowRecord"); err != nil {
+		return SFlowEthernetFrameFlowRecord{}, err
+	}
 	*data, fdf = (*data)[4:], SFlowFlowDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	es.EnterpriseID, es.Format = fdf.decode()
 	*data, es.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2457,7 +2778,7 @@ func decodeEthernetFrameFlowRecord(data *[]byte) (SFlowEthernetFrameFlowRecord, 
 	return es, nil
 }
 
-//SFlowOpenflowPortCounters  :  OVS-Sflow OpenFlow Port Counter  ( 20 Bytes )
+// SFlowOpenflowPortCounters  :  OVS-Sflow OpenFlow Port Counter  ( 20 Bytes )
 type SFlowOpenflowPortCounters struct {
 	SFlowBaseCounterRecord
 	DatapathID uint64
@@ -2468,6 +2789,9 @@ func decodeOpenflowportCounters(data *[]byte) (SFlowOpenflowPortCounters, error)
 	ofp := SFlowOpenflowPortCounters{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 20, "OpenflowportCounters"); err != nil {
+		return SFlowOpenflowPortCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	ofp.EnterpriseID, ofp.Format = cdf.decode()
 	*data, ofp.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2477,7 +2801,7 @@ func decodeOpenflowportCounters(data *[]byte) (SFlowOpenflowPortCounters, error)
 	return ofp, nil
 }
 
-//SFlowAppresourcesCounters  :  OVS_Sflow App Resources Counter ( 48 Bytes )
+// SFlowAppresourcesCounters  :  OVS_Sflow App Resources Counter ( 48 Bytes )
 type SFlowAppresourcesCounters struct {
 	SFlowBaseCounterRecord
 	UserTime   uint32
@@ -2494,6 +2818,9 @@ func decodeAppresourcesCounters(data *[]byte) (SFlowAppresourcesCounters, error)
 	app := SFlowAppresourcesCounters{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 48, "AppresourcesCounters"); err != nil {
+		return SFlowAppresourcesCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	app.EnterpriseID, app.Format = cdf.decode()
 	*data, app.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2509,7 +2836,7 @@ func decodeAppresourcesCounters(data *[]byte) (SFlowAppresourcesCounters, error)
 	return app, nil
 }
 
-//SFlowOVSDPCounters  :  OVS-Sflow DataPath Counter  ( 32 Bytes )
+// SFlowOVSDPCounters  :  OVS-Sflow DataPath Counter  ( 32 Bytes )
 type SFlowOVSDPCounters struct {
 	SFlowBaseCounterRecord
 	NHit     uint32
@@ -2524,6 +2851,9 @@ func decodeOVSDPCounters(data *[]byte) (SFlowOVSDPCounters, error) {
 	dp := SFlowOVSDPCounters{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 32, "OVSDPCounters"); err != nil {
+		return SFlowOVSDPCounters{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	dp.EnterpriseID, dp.Format = cdf.decode()
 	*data, dp.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
@@ -2537,31 +2867,44 @@ func decodeOVSDPCounters(data *[]byte) (SFlowOVSDPCounters, error) {
 	return dp, nil
 }
 
-//SFlowPORTNAME  :  OVS-Sflow PORTNAME Counter Sampletype ( 20 Bytes )
+// SFlowPORTNAME  :  OVS-Sflow PORTNAME Counter Sampletype ( 20 Bytes )
 type SFlowPORTNAME struct {
 	SFlowBaseCounterRecord
 	Len uint32
 	Str string
 }
 
-func decodeString(data *[]byte) (len uint32, str string) {
-	*data, len = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	str = string((*data)[:len])
-	if (len % 4) != 0 {
-		len += 4 - len%4
+func decodeString(data *[]byte) (uint32, string, error) {
+	if err := sflowNeed(data, 4, "string length"); err != nil {
+		return 0, "", err
 	}
-	*data = (*data)[len:]
-	return
+	var n uint32
+	*data, n = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
+	padded, err := sflowPadded(data, n, "string")
+	if err != nil {
+		return 0, "", err
+	}
+	str := string((*data)[:n])
+	*data = (*data)[padded:]
+	// Callers have always seen the padded length here; keep it.
+	return uint32(padded), str, nil
 }
 
 func decodePortnameCounters(data *[]byte) (SFlowPORTNAME, error) {
 	pn := SFlowPORTNAME{}
 	var cdf SFlowCounterDataFormat
 
+	if err := sflowNeed(data, 8, "PortnameCounters"); err != nil {
+		return SFlowPORTNAME{}, err
+	}
 	*data, cdf = (*data)[4:], SFlowCounterDataFormat(binary.BigEndian.Uint32((*data)[:4]))
 	pn.EnterpriseID, pn.Format = cdf.decode()
 	*data, pn.FlowDataLength = (*data)[4:], binary.BigEndian.Uint32((*data)[:4])
-	pn.Len, pn.Str = decodeString(data)
+	var err error
+	pn.Len, pn.Str, err = decodeString(data)
+	if err != nil {
+		return SFlowPORTNAME{}, err
+	}
 
 	return pn, nil
 }

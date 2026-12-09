@@ -3,7 +3,10 @@
 // Use of this source code is governed by a BSD-style license
 // that can be found in the LICENSE file in the root of the source
 // tree.
-
+// Copyright 2025 The GoPacket Authors. All rights reserved.
+//
+// Use of this source code is governed by a BSD-style license that can be found
+// in the LICENSE file in the root of the source tree.
 package layers
 
 import (
@@ -27,7 +30,7 @@ func (l AGUEVar1) LayerType() gopacket.LayerType {
 
 // LayerContents returns an empty byte array, because this header has no length.
 func (l AGUEVar1) LayerContents() []byte {
-	b := make([]byte, 0, 0)
+	b := make([]byte, 0)
 	return b
 }
 
@@ -37,7 +40,7 @@ func (l AGUEVar1) LayerPayload() []byte {
 }
 
 // SerializeTo writes our imaginary header into SerializeBuffer. This amount to a noop.
-func (l AGUEVar1) SerializeTo(buf gopacket.SerializeBuffer, opts gopacket.SerializeOptions) error {
+func (l AGUEVar1) SerializeTo(_ gopacket.SerializeBuffer, _ gopacket.SerializeOptions) error {
 	return nil
 }
 
@@ -50,7 +53,7 @@ func (l AGUEVar1) CanDecode() gopacket.LayerClass {
 // There's only one thing, the next header type, which is either IPv4 or IPv6.
 // They are crafted to keep their own header type in the first nibble.
 // So we peek into the IP header to get the next-layer protocol type.
-func (l *AGUEVar1) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
+func (l *AGUEVar1) DecodeFromBytes(data []byte, _ gopacket.DecodeFeedback) error {
 	if len(data) < 1 {
 		return errors.New("DecodeFromBytes() failed, no data")
 	}

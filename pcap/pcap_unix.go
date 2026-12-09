@@ -39,6 +39,7 @@ var (
 	pcapOpenLivePtr,
 	pcapOpenOfflinePtr,
 	pcapClosePtr,
+	pcapBreakloopPtr,
 	pcapGeterrPtr,
 	pcapStatsPtr,
 	pcapCompilePtr,
@@ -79,7 +80,8 @@ var (
 	pcapSetBufferSizePtr,
 	pcapSetImmediateModePtr,
 	pcapSetNonBlockPtr,
-	pcapGetSelectableFdPtr uintptr
+	pcapGetSelectableFdPtr,
+	pcapSetWantPktapPtr uintptr
 )
 
 func init() {
@@ -115,6 +117,7 @@ func LoadUnixPCAP() error {
 	pcapOpenLivePtr = mustLoad("pcap_open_live")
 	pcapOpenOfflinePtr = mustLoad("pcap_open_offline")
 	pcapClosePtr = mustLoad("pcap_close")
+	pcapBreakloopPtr = mightLoad("pcap_breakloop")
 	pcapGeterrPtr = mustLoad("pcap_geterr")
 	pcapStatsPtr = mustLoad("pcap_stats")
 	pcapCompilePtr = mustLoad("pcap_compile")
@@ -156,6 +159,7 @@ func LoadUnixPCAP() error {
 	pcapSetImmediateModePtr = mightLoad("pcap_set_immediate_mode")
 	pcapSetNonBlockPtr = mustLoad("pcap_setnonblock")
 	pcapGetSelectableFdPtr = mustLoad("pcap_get_selectable_fd")
+	pcapSetWantPktapPtr = mightLoad("pcap_set_want_pktap")
 
 	pcapLoaded = true
 	return nil
@@ -282,6 +286,12 @@ func (p *Handle) pcapClose() {
 	p.cptr = 0
 }
 
+func (p *Handle) pcapBreakloop() {
+	if p.cptr != 0 && pcapBreakloopPtr != 0 {
+		purego.SyscallN(pcapBreakloopPtr, uintptr(p.cptr))
+	}
+}
+
 func (p *Handle) pcapGeterr() error {
 	ret, _, _ := purego.SyscallN(pcapGeterrPtr, uintptr(p.cptr))
 	return errors.New(bytePtrToString(ret))
@@ -382,14 +392,14 @@ func pcapLookupnet(device string) (netp, maskp uint32, err error) {
 }
 
 func (b *BPF) pcapOfflineFilter(ci gopacket.CaptureInfo, data []byte) bool {
-	hdr := &b.hdr
+	var hdr pcapPkthdr
 	hdr.Ts = unix.NsecToTimeval(ci.Timestamp.UnixNano())
 	hdr.Caplen = uint32(len(data))
 	hdr.Len = uint32(ci.Length)
 	e, _, _ := purego.SyscallN(pcapOfflineFilterPtr,
 		uintptr(unsafe.Pointer(&b.bpf.bpf)),
-		uintptr(unsafe.Pointer(hdr)),
-		uintptr(unsafe.Pointer(&data[0])),
+		uintptr(unsafe.Pointer(&hdr)),
+		uintptr(unsafe.Pointer(unsafe.SliceData(data))),
 	)
 	return e != 0
 }
@@ -603,7 +613,7 @@ func pcapFindAllDevs() (pcapDevices, error) {
 func (p *Handle) pcapSendpacket(data []byte) error {
 	ret, _, _ := purego.SyscallN(pcapSendpacketPtr,
 		uintptr(p.cptr),
-		uintptr(unsafe.Pointer(&data[0])),
+		uintptr(unsafe.Pointer(unsafe.SliceData(data))),
 		uintptr(len(data)),
 	)
 	if pcapCint(ret) < 0 {

@@ -40,7 +40,7 @@ var UDPLitePortNames = map[UDPLitePort]string{}
 // or just "number" if there isn't.  Well-known names are stored in
 // TCPPortNames.
 func (a TCPPort) String() string {
-	if name, ok := TCPPortNames[a]; ok {
+	if name, ok := TCPPortNames(a); ok {
 		return fmt.Sprintf("%d(%s)", a, name)
 	}
 	return strconv.Itoa(int(a))
@@ -52,30 +52,54 @@ func (a TCPPort) String() string {
 //
 // Returns gopacket.LayerTypePayload for unknown/unsupported port numbers.
 func (a TCPPort) LayerType() gopacket.LayerType {
-	lt := tcpPortLayerType[uint16(a)]
-	if lt != 0 {
-		return lt
+	if tcpPortLayerTypeOverride.has(uint16(a)) {
+		return tcpPortLayerType[a]
+	}
+	switch a {
+	case 53:
+		return LayerTypeDNS
+	case 443: // https
+		return LayerTypeTLS
+	case 502: // modbustcp
+		return LayerTypeModbusTCP
+	case 636: // ldaps
+		return LayerTypeTLS
+	case 989: // ftps-data
+		return LayerTypeTLS
+	case 990: // ftps
+		return LayerTypeTLS
+	case 992: // telnets
+		return LayerTypeTLS
+	case 993: // imaps
+		return LayerTypeTLS
+	case 994: // ircs
+		return LayerTypeTLS
+	case 995: // pop3s
+		return LayerTypeTLS
+	case 2222: // EtherNet/IP-1
+		return LayerTypeENIP
+	case 3868: // diameter
+		return LayerTypeDiameter
+	case 5061: // sips
+		return LayerTypeTLS
+	case 5082: // sip-tls
+		return LayerTypeTLS
+	case 5083: // sip-tls
+		return LayerTypeTLS
+	case 44818: // EtherNet/IP-2
+		return LayerTypeENIP
 	}
 	return gopacket.LayerTypePayload
 }
 
-var tcpPortLayerType = [65536]gopacket.LayerType{
-	53:   LayerTypeDNS,
-	443:  LayerTypeTLS,       // https
-	502:  LayerTypeModbusTCP, // modbustcp
-	636:  LayerTypeTLS,       // ldaps
-	989:  LayerTypeTLS,       // ftps-data
-	990:  LayerTypeTLS,       // ftps
-	992:  LayerTypeTLS,       // telnets
-	993:  LayerTypeTLS,       // imaps
-	994:  LayerTypeTLS,       // ircs
-	995:  LayerTypeTLS,       // pop3s
-	5061: LayerTypeTLS,       // ips
-}
+var tcpPortLayerTypeOverride bitfield
+
+var tcpPortLayerType = map[TCPPort]gopacket.LayerType{}
 
 // RegisterTCPPortLayerType creates a new mapping between a TCPPort
 // and an underlaying LayerType.
 func RegisterTCPPortLayerType(port TCPPort, layerType gopacket.LayerType) {
+	tcpPortLayerTypeOverride.set(uint16(port))
 	tcpPortLayerType[port] = layerType
 }
 
@@ -83,7 +107,7 @@ func RegisterTCPPortLayerType(port TCPPort, layerType gopacket.LayerType) {
 // or just "number" if there isn't.  Well-known names are stored in
 // UDPPortNames.
 func (a UDPPort) String() string {
-	if name, ok := UDPPortNames[a]; ok {
+	if name, ok := UDPPortNames(a); ok {
 		return fmt.Sprintf("%d(%s)", a, name)
 	}
 	return strconv.Itoa(int(a))
@@ -95,35 +119,66 @@ func (a UDPPort) String() string {
 //
 // Returns gopacket.LayerTypePayload for unknown/unsupported port numbers.
 func (a UDPPort) LayerType() gopacket.LayerType {
-	lt := udpPortLayerType[uint16(a)]
-	if lt != 0 {
-		return lt
+	if udpPortLayerTypeOverride.has(uint16(a)) {
+		return udpPortLayerType[a]
+	}
+	switch a {
+	case 53:
+		return LayerTypeDNS
+	case 67:
+		return LayerTypeDHCPv4
+	case 68:
+		return LayerTypeDHCPv4
+	case 123:
+		return LayerTypeNTP
+	case 546:
+		return LayerTypeDHCPv6
+	case 547:
+		return LayerTypeDHCPv6
+	case 623:
+		return LayerTypeRMCP
+	case 666:
+		return LayerTypeAGUEVar0
+	case 1000:
+		return LayerTypeAPSP
+	case 1812:
+		return LayerTypeRADIUS
+	case 2123:
+		return LayerTypeGTPv2
+	case 2152:
+		return LayerTypeGTPv1U
+	case 2222: // EtherNet/IP-1
+		return LayerTypeENIP
+	case 3784:
+		return LayerTypeBFD
+	case 3868: // diameter
+		return LayerTypeDiameter
+	case 4789:
+		return LayerTypeVXLAN
+	case 5060:
+		return LayerTypeSIP
+	case 5082: // sip
+		return LayerTypeSIP
+	case 5083: // sip
+		return LayerTypeSIP
+	case 6081:
+		return LayerTypeGeneve
+	case 6343:
+		return LayerTypeSFlow
+	case 44818: // EtherNet/IP-2
+		return LayerTypeENIP
 	}
 	return gopacket.LayerTypePayload
 }
 
-var udpPortLayerType = [65536]gopacket.LayerType{
-	53:   LayerTypeDNS,
-	123:  LayerTypeNTP,
-	4789: LayerTypeVXLAN,
-	67:   LayerTypeDHCPv4,
-	68:   LayerTypeDHCPv4,
-	546:  LayerTypeDHCPv6,
-	547:  LayerTypeDHCPv6,
-	666:  LayerTypeAGUEVar0,
-	1000: LayerTypeAPSP,
-	5060: LayerTypeSIP,
-	6343: LayerTypeSFlow,
-	6081: LayerTypeGeneve,
-	3784: LayerTypeBFD,
-	2152: LayerTypeGTPv1U,
-	623:  LayerTypeRMCP,
-	1812: LayerTypeRADIUS,
-}
+var udpPortLayerTypeOverride bitfield
+
+var udpPortLayerType = map[UDPPort]gopacket.LayerType{}
 
 // RegisterUDPPortLayerType creates a new mapping between a UDPPort
 // and an underlaying LayerType.
 func RegisterUDPPortLayerType(port UDPPort, layerType gopacket.LayerType) {
+	udpPortLayerTypeOverride.set(uint16(port))
 	udpPortLayerType[port] = layerType
 }
 
@@ -141,10 +196,43 @@ func (a RUDPPort) String() string {
 // or just "number" if there isn't.  Well-known names are stored in
 // SCTPPortNames.
 func (a SCTPPort) String() string {
-	if name, ok := SCTPPortNames[a]; ok {
+	if name, ok := SCTPPortNames(a); ok {
 		return fmt.Sprintf("%d(%s)", a, name)
 	}
 	return strconv.Itoa(int(a))
+}
+
+// LayerType returns a LayerType that would be able to decode the
+// application payload. It uses some well-known ports such as 3868 for
+// Diameter.
+//
+// Returns gopacket.LayerTypePayload for unknown/unsupported port numbers.
+func (a SCTPPort) LayerType() gopacket.LayerType {
+	if sctpPortLayerTypeOverride.has(uint16(a)) {
+		return sctpPortLayerType[a]
+	}
+	switch a {
+	case 3868: // diameter
+		return LayerTypeDiameter
+	case 5060: // sip
+		return LayerTypeSIP
+	case 5082: // sip
+		return LayerTypeSIP
+	case 5083: // sip
+		return LayerTypeSIP
+	}
+	return gopacket.LayerTypePayload
+}
+
+var sctpPortLayerTypeOverride bitfield
+
+var sctpPortLayerType = map[SCTPPort]gopacket.LayerType{}
+
+// RegisterSCTPPortLayerType creates a new mapping between a SCTPPort
+// and an underlying LayerType.
+func RegisterSCTPPortLayerType(port SCTPPort, layerType gopacket.LayerType) {
+	sctpPortLayerTypeOverride.set(uint16(port))
+	sctpPortLayerType[port] = layerType
 }
 
 // String returns the port as "number(name)" if there's a well-known port name,

@@ -386,7 +386,7 @@ func (r *Ring) RemoveBPFFilter() error {
 func (r *Ring) WritePacketData(data []byte) error {
 	rv, _, _ := purego.SyscallN(pfringSendPtr,
 		r.cptr,
-		uintptr(unsafe.Pointer(&data[0])),
+		uintptr(unsafe.Pointer(unsafe.SliceData(data))),
 		uintptr(len(data)),
 		1,
 	)

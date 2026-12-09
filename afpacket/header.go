@@ -38,6 +38,9 @@ type header interface {
 	getData(opts *options) []byte
 	// getLength returns the total length of the packet.
 	getLength() int
+	// getSnaplen returns the number of bytes of the packet the kernel
+	// placed in the ring.
+	getSnaplen() int
 	// getIfaceIndex returns the index of the network interface
 	// where the packet was seen. The index can later be translated to a name.
 	getIfaceIndex() int
@@ -56,8 +59,85 @@ func tpAlign(x int) int {
 	return int((uint(x) + tpacketAlignment - 1) &^ (tpacketAlignment - 1))
 }
 
-type v1header tpacketHdr
-type v2header tpacket2Hdr
+type v1header struct {
+	tp_status  uint64
+	tp_len     uint32
+	tp_snaplen uint32
+	tp_mac     uint16
+	tp_net     uint16
+	tp_sec     uint32
+	tp_usec    uint32
+	_          [4]byte
+}
+type tpacket_bd_ts struct {
+	ts_sec uint32
+	anon0  [4]byte
+}
+
+type tpacket_hdr_v1 struct {
+	block_status        uint32
+	num_pkts            uint32
+	offset_to_first_pkt uint32
+	blk_len             uint32
+	seq_num             uint64
+	ts_first_pkt        tpacket_bd_ts
+	ts_last_pkt         tpacket_bd_ts
+}
+
+type v2header struct {
+	tp_status    uint32
+	tp_len       uint32
+	tp_snaplen   uint32
+	tp_mac       uint16
+	tp_net       uint16
+	tp_sec       uint32
+	tp_nsec      uint32
+	tp_vlan_tci  uint16
+	tp_vlan_tpid uint16
+	tp_padding   [4]byte
+}
+
+type sockAddrLL struct {
+	sll_family   uint16
+	sll_protocol uint16
+	sll_ifindex  int32
+	sll_hatype   uint16
+	sll_pkttype  uint8
+	sll_halen    uint8
+	sll_addr     [8]byte
+}
+
+type tpacketHdrVarient1 struct {
+	rxHash   uint32
+	vlanTCI  uint32
+	vlanTPID uint16
+	_        [2]byte
+}
+
+type tpacketBlockDesc struct {
+	version      uint32
+	offsetToPriv uint32
+	hdr          [40]byte
+}
+
+type tpacket3_hdr struct {
+	tp_next_offset uint32
+	tp_sec         uint32
+	tp_nsec        uint32
+	tp_snaplen     uint32
+	tp_len         uint32
+	tp_status      uint32
+	tp_mac         uint16
+	tp_net         uint16
+	anon0          [12]byte
+	tp_padding     [8]byte
+}
+
+const ETH_ALEN = 0x6
+const VLAN_HLEN = 0x4
+const sizeof_struct_tpacket2_hdr = 0x20
+const sizeof_struct_tpacket3_hdr = 0x30
+const sizeof_struct_tpacket_hdr = 0x20
 
 func makeSlice(start uintptr, length int) (data []byte) {
 	slice := (*reflect.SliceHeader)(unsafe.Pointer(&data))
@@ -67,37 +147,49 @@ func makeSlice(start uintptr, length int) (data []byte) {
 	return
 }
 
-func insertVlanHeader(data []byte, vlanTCI int, opts *options) []byte {
-	if vlanTCI == 0 || !opts.addVLANHeader {
+// insertVlanHeader puts the tag the kernel stripped back behind the two MAC
+// addresses, with the TPID the kernel reported (802.1Q or 802.1ad; kernels
+// before 3.14 report none, then 802.1Q is assumed).
+func insertVlanHeader(data []byte, vlanTCI, vlanTPID int, opts *options) []byte {
+	// Packets captured without an Ethernet header (SocketDgram, layer-3
+	// devices) can be shorter than the two MAC addresses the tag goes behind.
+	if vlanTCI == 0 || !opts.addVLANHeader || len(data) < ETH_ALEN*2 {
 		return data
 	}
-	eth := make([]byte, 0, len(data)+vlanHLen)
-	eth = append(eth, data[0:ethALen*2]...)
-	eth = append(eth, []byte{0x81, 0, byte((vlanTCI >> 8) & 0xff), byte(vlanTCI & 0xff)}...)
-	return append(eth, data[ethALen*2:]...)
+	if vlanTPID == 0 {
+		vlanTPID = unix.ETH_P_8021Q
+	}
+
+	eth := make([]byte, 0, len(data)+VLAN_HLEN)
+	eth = append(eth, data[0:ETH_ALEN*2]...)
+	eth = append(eth, byte(vlanTPID>>8), byte(vlanTPID), byte((vlanTCI>>8)&0xff), byte(vlanTCI&0xff))
+	return append(eth, data[ETH_ALEN*2:]...)
 }
 
 func (h *v1header) getVLAN() int {
 	return -1
 }
 func (h *v1header) getStatus() int {
-	return int(h.Status)
+	return int(h.tp_status)
 }
 func (h *v1header) clearStatus() {
-	h.Status = 0
+	h.tp_status = 0
 }
 func (h *v1header) getTime() time.Time {
-	return time.Unix(int64(h.Sec), int64(h.Usec)*1000)
+	return time.Unix(int64(h.tp_sec), int64(h.tp_usec)*1000)
 }
 func (h *v1header) getData(opts *options) []byte {
-	return makeSlice(uintptr(unsafe.Pointer(h))+uintptr(h.Mac), int(h.Snaplen))
+	return makeSlice(uintptr(unsafe.Pointer(h))+uintptr(h.tp_mac), int(h.tp_snaplen))
 }
 func (h *v1header) getLength() int {
-	return int(h.Len)
+	return int(h.tp_len)
+}
+func (h *v1header) getSnaplen() int {
+	return int(h.tp_snaplen)
 }
 func (h *v1header) getIfaceIndex() int {
-	ll := (*sockaddrLL)(unsafe.Pointer(uintptr(unsafe.Pointer(h)) + uintptr(tpAlign(int(sizeofTpacketHdr)))))
-	return int(ll.Ifindex)
+	ll := (*sockAddrLL)(unsafe.Pointer(uintptr(unsafe.Pointer(h)) + uintptr(tpAlign(int(sizeof_struct_tpacket_hdr)))))
+	return int(ll.sll_ifindex)
 }
 func (h *v1header) next() bool {
 	return false
@@ -107,24 +199,27 @@ func (h *v2header) getVLAN() int {
 	return -1
 }
 func (h *v2header) getStatus() int {
-	return int(h.Status)
+	return int(h.tp_status)
 }
 func (h *v2header) clearStatus() {
-	h.Status = 0
+	h.tp_status = 0
 }
 func (h *v2header) getTime() time.Time {
-	return time.Unix(int64(h.Sec), int64(h.Nsec))
+	return time.Unix(int64(h.tp_sec), int64(h.tp_nsec))
 }
 func (h *v2header) getData(opts *options) []byte {
-	data := makeSlice(uintptr(unsafe.Pointer(h))+uintptr(h.Mac), int(h.Snaplen))
-	return insertVlanHeader(data, int(h.Vlan_tci), opts)
+	data := makeSlice(uintptr(unsafe.Pointer(h))+uintptr(h.tp_mac), int(h.tp_snaplen))
+	return insertVlanHeader(data, int(h.tp_vlan_tci), int(h.tp_vlan_tpid), opts)
 }
 func (h *v2header) getLength() int {
-	return int(h.Len)
+	return int(h.tp_len)
+}
+func (h *v2header) getSnaplen() int {
+	return int(h.tp_snaplen)
 }
 func (h *v2header) getIfaceIndex() int {
-	ll := (*sockaddrLL)(unsafe.Pointer(uintptr(unsafe.Pointer(h)) + uintptr(tpAlign(int(sizeofTpacket2Hdr)))))
-	return int(ll.Ifindex)
+	ll := (*sockAddrLL)(unsafe.Pointer(uintptr(unsafe.Pointer(h)) + uintptr(tpAlign(int(sizeof_struct_tpacket2_hdr)))))
+	return int(ll.sll_ifindex)
 }
 func (h *v2header) next() bool {
 	return false
@@ -132,57 +227,68 @@ func (h *v2header) next() bool {
 
 type v3wrapper struct {
 	block    *tpacketBlockDesc
-	blockhdr *tpacketHdrV1
-	packet   *tpacket3Hdr
+	blockhdr *tpacket_hdr_v1
+	packet   *tpacket3_hdr
 	used     uint32
 }
 
 func initV3Wrapper(block unsafe.Pointer) (w v3wrapper) {
 	w.block = (*tpacketBlockDesc)(block)
-	w.blockhdr = (*tpacketHdrV1)(unsafe.Pointer(&w.block.Hdr[0]))
-	w.packet = (*tpacket3Hdr)(unsafe.Pointer(uintptr(block) + uintptr(w.blockhdr.Offset_to_first_pkt)))
+	w.blockhdr = (*tpacket_hdr_v1)(unsafe.Pointer(&w.block.hdr[0]))
+	w.packet = (*tpacket3_hdr)(unsafe.Pointer(uintptr(block) + uintptr(w.blockhdr.offset_to_first_pkt)))
 	return
 }
 
 func (w *v3wrapper) getVLAN() int {
-	if w.packet.Status&unix.TP_STATUS_VLAN_VALID != 0 {
-		return int(w.packet.Hv1.Vlan_tci & 0xfff)
+	if w.packet.tp_status&unix.TP_STATUS_VLAN_VALID != 0 {
+		hv1 := (*tpacketHdrVarient1)(unsafe.Pointer(&w.packet.anon0[0]))
+		return int(hv1.vlanTCI & 0xfff)
 	}
 	return -1
 }
 
 func (w *v3wrapper) getStatus() int {
-	return int(w.blockhdr.Block_status)
+	return int(w.blockhdr.block_status)
 }
 func (w *v3wrapper) clearStatus() {
-	w.blockhdr.Block_status = 0
+	w.blockhdr.block_status = 0
 }
 func (w *v3wrapper) getTime() time.Time {
-	return time.Unix(int64(w.packet.Sec), int64(w.packet.Nsec))
+	return time.Unix(int64(w.packet.tp_sec), int64(w.packet.tp_nsec))
 }
 func (w *v3wrapper) getData(opts *options) []byte {
-	data := makeSlice(uintptr(unsafe.Pointer(w.packet))+uintptr(w.packet.Mac), int(w.packet.Snaplen))
-	return insertVlanHeader(data, int(w.packet.Hv1.Vlan_tci), opts)
+	data := makeSlice(uintptr(unsafe.Pointer(w.packet))+uintptr(w.packet.tp_mac), int(w.packet.tp_snaplen))
+
+	hv1 := (*tpacketHdrVarient1)(unsafe.Pointer(&w.packet.anon0[0]))
+	return insertVlanHeader(data, int(hv1.vlanTCI), int(hv1.vlanTPID), opts)
 }
 func (w *v3wrapper) getLength() int {
-	return int(w.packet.Len)
+	// The kernel does not clear the packet area of a block it hands over
+	// empty, so w.packet is whatever the last pass over the ring left there.
+	if w.blockhdr.num_pkts == 0 {
+		return 0
+	}
+	return int(w.packet.tp_len)
+}
+func (w *v3wrapper) getSnaplen() int {
+	return int(w.packet.tp_snaplen)
 }
 func (w *v3wrapper) getIfaceIndex() int {
-	ll := (*sockaddrLL)(unsafe.Pointer(uintptr(unsafe.Pointer(w.packet)) + uintptr(tpAlign(int(sizeofTpacket3Hdr)))))
-	return int(ll.Ifindex)
+	ll := (*sockAddrLL)(unsafe.Pointer(uintptr(unsafe.Pointer(w.packet)) + uintptr(tpAlign(int(sizeof_struct_tpacket3_hdr)))))
+	return int(ll.sll_ifindex)
 }
 func (w *v3wrapper) next() bool {
 	w.used++
-	if w.used >= w.blockhdr.Num_pkts {
+	if w.used >= w.blockhdr.num_pkts {
 		return false
 	}
 
 	next := uintptr(unsafe.Pointer(w.packet))
-	if w.packet.Next_offset != 0 {
-		next += uintptr(w.packet.Next_offset)
+	if w.packet.tp_next_offset != 0 {
+		next += uintptr(w.packet.tp_next_offset)
 	} else {
-		next += uintptr(tpAlign(int(w.packet.Snaplen) + int(w.packet.Mac)))
+		next += uintptr(tpAlign(int(w.packet.tp_snaplen) + int(w.packet.tp_mac)))
 	}
-	w.packet = (*tpacket3Hdr)(unsafe.Pointer(next))
+	w.packet = (*tpacket3_hdr)(unsafe.Pointer(next))
 	return true
 }

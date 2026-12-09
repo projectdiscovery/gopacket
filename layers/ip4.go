@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"math"
 	"net"
 	"strings"
 
@@ -23,6 +24,12 @@ const (
 	IPv4EvilBit       IPv4Flag = 1 << 2 // http://tools.ietf.org/html/rfc3514 ;)
 	IPv4DontFragment  IPv4Flag = 1 << 1
 	IPv4MoreFragments IPv4Flag = 1 << 0
+)
+
+// source route option types (RFC 791)
+const (
+	ipv4OptionLSRR uint8 = 131
+	ipv4OptionSSRR uint8 = 137
 )
 
 func (f IPv4Flag) String() string {
@@ -91,11 +98,33 @@ func (ip *IPv4) getIPv4OptionSize() uint8 {
 
 		}
 	}
+	// the header bytes behind End of Option List count towards IHL too
+	optionSize += uint8(len(ip.Padding))
 	// make sure the options are aligned to 32 bit boundary
 	if (optionSize % 4) != 0 {
 		optionSize += 4 - (optionSize % 4)
 	}
 	return optionSize
+}
+
+// finalDstIP returns the address the packet is finally delivered to, which
+// the TCP/UDP pseudo-header uses. While a source route option has addresses
+// left to visit, DstIP is only the next hop and the final destination is the
+// last address of the option (RFC 791).
+func (ip *IPv4) finalDstIP() net.IP {
+	for _, opt := range ip.Options {
+		if opt.OptionType != ipv4OptionLSRR && opt.OptionType != ipv4OptionSSRR {
+			continue
+		}
+		// OptionData is the pointer, then the addresses. The pointer counts
+		// from the option type, 2 bytes before OptionData, and exceeds the
+		// option length once the route is used up.
+		n := len(opt.OptionData)
+		if n >= 5 && int(opt.OptionData[0]) <= n+2 {
+			return net.IP(opt.OptionData[n-4:])
+		}
+	}
+	return ip.DstIP
 }
 
 // SerializeTo writes the serialized form of this layer into the
@@ -124,6 +153,9 @@ func (ip *IPv4) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeO
 	copy(bytes[16:20], ip.DstIP)
 
 	curLocation := 20
+	// PrependBytes does not zero: clear the option area so alignment bytes
+	// never carry what the buffer held before.
+	copy(bytes[curLocation:], lotsOfZeros[:])
 	// Now, we will encode the options
 	for _, opt := range ip.Options {
 		switch opt.OptionType {
@@ -139,6 +171,14 @@ func (ip *IPv4) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeO
 			bytes[curLocation] = opt.OptionType
 			bytes[curLocation+1] = opt.OptionLength
 
+			// the type and length bytes occupy two octets, so a non-trivial
+			// option must declare a length of at least 2. without this guard
+			// opt.OptionLength-2 underflows below and the copy slices a
+			// reversed range, panicking with "slice bounds out of range".
+			if opt.OptionLength < 2 {
+				return fmt.Errorf("invalid IP option type %v length %d, must be greater than 2", opt.OptionType, opt.OptionLength)
+			}
+
 			// sanity checking to protect us from buffer overrun
 			if len(opt.OptionData) > int(opt.OptionLength-2) {
 				return errors.New("option length is smaller than length of option data")
@@ -147,35 +187,19 @@ func (ip *IPv4) SerializeTo(b gopacket.SerializeBuffer, opts gopacket.SerializeO
 			curLocation += int(opt.OptionLength)
 		}
 	}
+	// the decoder keeps the bytes behind End of Option List in Padding
+	copy(bytes[curLocation:], ip.Padding)
 
 	if opts.ComputeChecksums {
-		ip.Checksum = checksum(bytes)
+		// Clear checksum bytes
+		bytes[10] = 0
+		bytes[11] = 0
+
+		csum := gopacket.ComputeChecksum(bytes, 0)
+		ip.Checksum = gopacket.FoldChecksum(csum)
 	}
 	binary.BigEndian.PutUint16(bytes[10:], ip.Checksum)
 	return nil
-}
-
-func checksum(bytes []byte) uint16 {
-	// Clear checksum bytes
-	bytes[10] = 0
-	bytes[11] = 0
-
-	// Compute checksum
-	var csum uint32
-	for i := 0; i < len(bytes); i += 2 {
-		csum += uint32(bytes[i]) << 8
-		csum += uint32(bytes[i+1])
-	}
-	for {
-		// Break when sum is less or equals to 0xFFFF
-		if csum <= 65535 {
-			break
-		}
-		// Add carry to the sum
-		csum = (csum >> 16) + uint32(uint16(csum))
-	}
-	// Flip all the bits
-	return ^uint16(csum)
 }
 
 func (ip *IPv4) flagsfrags() (ff uint16) {
@@ -190,12 +214,91 @@ func (ip *IPv4) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 		df.SetTruncated()
 		return fmt.Errorf("Invalid ip4 header. Length %d less than 20", len(data))
 	}
-	flagsfrags := binary.BigEndian.Uint16(data[6:8])
 
-	ip.Version = uint8(data[0]) >> 4
-	ip.IHL = uint8(data[0]) & 0x0F
-	ip.TOS = data[1]
 	ip.Length = binary.BigEndian.Uint16(data[2:4])
+	ip.IHL = uint8(data[0]) & 0x0F
+
+	// This code is added for the following enviroment:
+	// * Windows 10 with TSO option activated. ( tested on Hyper-V, RealTek ethernet driver )
+	length := int(ip.Length)
+	if length == 0 {
+		// If using TSO(TCP Segmentation Offload), length is zero.
+		// The actual packet length is the length of data, which may be
+		// more than the 16-bit field can hold: keep the real value in an
+		// int and only clamp what is stored in the field.
+		length = len(data)
+		ip.Length = uint16(min(length, math.MaxUint16))
+	}
+
+	if length < 20 {
+		return fmt.Errorf("Invalid (too small) IP length (%d < 20)", length)
+	} else if ip.IHL < 5 {
+		return fmt.Errorf("Invalid (too small) IP header length (%d < 5)", ip.IHL)
+	} else if int(ip.IHL*4) > length {
+		return fmt.Errorf("Invalid IP header length > IP length (%d > %d)", ip.IHL, length)
+	}
+
+	if cmp := len(data) - length; cmp > 0 {
+		data = data[:length]
+	} else if cmp < 0 {
+		df.SetTruncated()
+		if int(ip.IHL)*4 > len(data) {
+			return errors.New("Not all IP header bytes available")
+		}
+	}
+
+	ip.Options = ip.Options[:0]
+	ip.Padding = nil
+	ip.Contents = data[:ip.IHL*4]
+	ip.Payload = data[ip.IHL*4:]
+
+	// From here on, data contains the header options.
+	headerOptionsData := data[20 : ip.IHL*4]
+	// Pull out IP options
+pullOutOptions:
+	for len(headerOptionsData) > 0 {
+		if ip.Options == nil {
+			// Pre-allocate to avoid growing the slice too much.
+			ip.Options = make([]IPv4Option, 0, 4)
+		}
+
+		opt := IPv4Option{OptionType: headerOptionsData[0]}
+		switch opt.OptionType {
+		case 0: // End of options
+			opt.OptionLength = 1
+			ip.Options = append(ip.Options, opt)
+			ip.Padding = headerOptionsData[1:]
+			headerOptionsData = headerOptionsData[1:]
+			break pullOutOptions
+		case 1: // 1 byte padding
+			opt.OptionLength = 1
+			headerOptionsData = headerOptionsData[1:]
+			ip.Options = append(ip.Options, opt)
+		default:
+			if len(headerOptionsData) < 2 {
+				df.SetTruncated()
+				return fmt.Errorf("Invalid ip4 option length. Length %d less than 2", len(headerOptionsData))
+			}
+
+			opt.OptionLength = headerOptionsData[1]
+			if len(headerOptionsData) < int(opt.OptionLength) {
+				df.SetTruncated()
+				return fmt.Errorf("IP option length exceeds remaining IP header size, option type %v length %v", opt.OptionType, opt.OptionLength)
+			}
+			// The length counts the type and length bytes, so 2 is the
+			// smallest valid value: an option with no data (RFC 791 3.1).
+			if opt.OptionLength < 2 {
+				return fmt.Errorf("Invalid IP option type %v length %d. Must be at least 2", opt.OptionType, opt.OptionLength)
+			}
+			opt.OptionData = headerOptionsData[2:opt.OptionLength]
+			headerOptionsData = headerOptionsData[opt.OptionLength:]
+			ip.Options = append(ip.Options, opt)
+		}
+	}
+
+	flagsfrags := binary.BigEndian.Uint16(data[6:8])
+	ip.Version = data[0] >> 4
+	ip.TOS = data[1]
 	ip.Id = binary.BigEndian.Uint16(data[4:6])
 	ip.Flags = IPv4Flag(flagsfrags >> 13)
 	ip.FragOffset = flagsfrags & 0x1FFF
@@ -204,73 +307,7 @@ func (ip *IPv4) DecodeFromBytes(data []byte, df gopacket.DecodeFeedback) error {
 	ip.Checksum = binary.BigEndian.Uint16(data[10:12])
 	ip.SrcIP = data[12:16]
 	ip.DstIP = data[16:20]
-	ip.Options = ip.Options[:0]
-	ip.Padding = nil
-	// Set up an initial guess for contents/payload... we'll reset these soon.
-	ip.BaseLayer = BaseLayer{Contents: data}
 
-	// This code is added for the following enviroment:
-	// * Windows 10 with TSO option activated. ( tested on Hyper-V, RealTek ethernet driver )
-	if ip.Length == 0 {
-		// If using TSO(TCP Segmentation Offload), length is zero.
-		// The actual packet length is the length of data.
-		ip.Length = uint16(len(data))
-	}
-
-	if ip.Length < 20 {
-		return fmt.Errorf("Invalid (too small) IP length (%d < 20)", ip.Length)
-	} else if ip.IHL < 5 {
-		return fmt.Errorf("Invalid (too small) IP header length (%d < 5)", ip.IHL)
-	} else if int(ip.IHL*4) > int(ip.Length) {
-		return fmt.Errorf("Invalid IP header length > IP length (%d > %d)", ip.IHL, ip.Length)
-	}
-	if cmp := len(data) - int(ip.Length); cmp > 0 {
-		data = data[:ip.Length]
-	} else if cmp < 0 {
-		df.SetTruncated()
-		if int(ip.IHL)*4 > len(data) {
-			return errors.New("Not all IP header bytes available")
-		}
-	}
-	ip.Contents = data[:ip.IHL*4]
-	ip.Payload = data[ip.IHL*4:]
-	// From here on, data contains the header options.
-	data = data[20 : ip.IHL*4]
-	// Pull out IP options
-	for len(data) > 0 {
-		if ip.Options == nil {
-			// Pre-allocate to avoid growing the slice too much.
-			ip.Options = make([]IPv4Option, 0, 4)
-		}
-		opt := IPv4Option{OptionType: data[0]}
-		switch opt.OptionType {
-		case 0: // End of options
-			opt.OptionLength = 1
-			ip.Options = append(ip.Options, opt)
-			ip.Padding = data[1:]
-			return nil
-		case 1: // 1 byte padding
-			opt.OptionLength = 1
-			data = data[1:]
-			ip.Options = append(ip.Options, opt)
-		default:
-			if len(data) < 2 {
-				df.SetTruncated()
-				return fmt.Errorf("Invalid ip4 option length. Length %d less than 2", len(data))
-			}
-			opt.OptionLength = data[1]
-			if len(data) < int(opt.OptionLength) {
-				df.SetTruncated()
-				return fmt.Errorf("IP option length exceeds remaining IP header size, option type %v length %v", opt.OptionType, opt.OptionLength)
-			}
-			if opt.OptionLength <= 2 {
-				return fmt.Errorf("Invalid IP option type %v length %d. Must be greater than 2", opt.OptionType, opt.OptionLength)
-			}
-			opt.OptionData = data[2:opt.OptionLength]
-			data = data[opt.OptionLength:]
-			ip.Options = append(ip.Options, opt)
-		}
-	}
 	return nil
 }
 
@@ -282,7 +319,13 @@ func (i *IPv4) NextLayerType() gopacket.LayerType {
 	if i.Flags&IPv4MoreFragments != 0 || i.FragOffset != 0 {
 		return gopacket.LayerTypeFragment
 	}
-	return i.Protocol.LayerType()
+	next := i.Protocol.LayerType()
+	if LayerClassIPv6Extension.Contains(next) {
+		// IPProtocolMetadata is shared with IPv6. Extension headers don't
+		// exist in IPv4, so hosts drop these like any unknown protocol.
+		return gopacket.LayerTypeZero
+	}
+	return next
 }
 
 func decodeIPv4(data []byte, p gopacket.PacketBuilder) error {
@@ -322,4 +365,18 @@ func (ip *IPv4) AddressTo4() error {
 	ip.SrcIP = src
 	ip.DstIP = dst
 	return nil
+}
+
+func (ip *IPv4) VerifyChecksum() (error, gopacket.ChecksumVerificationResult) {
+	existing := ip.Checksum
+	verification := gopacket.ComputeChecksum(ip.Contents, 0)
+	correct := gopacket.FoldChecksum(verification - uint32(existing))
+	return nil, gopacket.ChecksumVerificationResult{
+		// RFC 1071: the sum over the data including its checksum is all
+		// ones. Comparing with correct would reject 0xffff, which equals 0
+		// in one's complement arithmetic.
+		Valid:   gopacket.FoldChecksum(verification) == 0,
+		Correct: uint32(correct),
+		Actual:  uint32(existing),
+	}
 }
