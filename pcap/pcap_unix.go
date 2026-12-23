@@ -313,6 +313,13 @@ func (p *Handle) pcapStats() (*Stats, error) {
 // for libpcap < 1.8 pcap_compile is NOT thread-safe, so protect it.
 var pcapCompileMu sync.Mutex
 
+// pcapBpfProgram wraps the bpf_program ABI struct. goOwned marks a program
+// whose instructions live in Go memory, which libpcap must never free.
+type pcapBpfProgram struct {
+	abi     pcapBpfProgramABI
+	goOwned bool
+}
+
 func (p *Handle) pcapCompile(expr string, maskp uint32) (pcapBpfProgram, error) {
 	var bpf pcapBpfProgram
 	cexpr, err := syscall.BytePtrFromString(expr)
@@ -323,7 +330,7 @@ func (p *Handle) pcapCompile(expr string, maskp uint32) (pcapBpfProgram, error) 
 	defer pcapCompileMu.Unlock()
 	res, _, _ := purego.SyscallN(pcapCompilePtr,
 		uintptr(p.cptr),
-		uintptr(unsafe.Pointer(&bpf)),
+		uintptr(unsafe.Pointer(&bpf.abi)),
 		uintptr(unsafe.Pointer(cexpr)),
 		uintptr(1),
 		uintptr(maskp),
@@ -335,11 +342,13 @@ func (p *Handle) pcapCompile(expr string, maskp uint32) (pcapBpfProgram, error) 
 }
 
 func (p pcapBpfProgram) free() {
-	purego.SyscallN(pcapFreecodePtr, uintptr(unsafe.Pointer(&p)))
+	if !p.goOwned && p.abi.Insns != nil {
+		purego.SyscallN(pcapFreecodePtr, uintptr(unsafe.Pointer(&p.abi)))
+	}
 }
 
 func (p pcapBpfProgram) toBPFInstruction() []BPFInstruction {
-	bpfInsn := (*[bpfInstructionBufferSize]pcapBpfInstruction)(unsafe.Pointer(p.Insns))[0:p.Len:p.Len]
+	bpfInsn := (*[bpfInstructionBufferSize]pcapBpfInstruction)(unsafe.Pointer(p.abi.Insns))[0:p.abi.Len:p.abi.Len]
 	bpfInstruction := make([]BPFInstruction, len(bpfInsn))
 
 	for i, v := range bpfInsn {
@@ -352,20 +361,18 @@ func (p pcapBpfProgram) toBPFInstruction() []BPFInstruction {
 }
 
 func pcapBpfProgramFromInstructions(bpfInstructions []BPFInstruction) pcapBpfProgram {
-	var bpf pcapBpfProgram
-	bpf.Len = uint32(len(bpfInstructions))
 	insns := make([]pcapBpfInstruction, len(bpfInstructions))
-
-	for i, v := range bpfInstructions {
-		insns[i].Code = v.Code
-		insns[i].Jt = v.Jt
-		insns[i].Jf = v.Jf
-		insns[i].K = v.K
+	for i, insn := range bpfInstructions {
+		insns[i] = pcapBpfInstruction(insn)
 	}
 
-	bpf.Insns = &insns[0]
-	runtime.KeepAlive(insns)
-	return bpf
+	return pcapBpfProgram{
+		abi: pcapBpfProgramABI{
+			Len:   uint32(len(insns)),
+			Insns: unsafe.SliceData(insns),
+		},
+		goOwned: true,
+	}
 }
 
 func pcapLookupnet(device string) (netp, maskp uint32, err error) {
@@ -394,18 +401,25 @@ func pcapLookupnet(device string) (netp, maskp uint32, err error) {
 func (b *BPF) pcapOfflineFilter(ci gopacket.CaptureInfo, data []byte) bool {
 	var hdr pcapPkthdr
 	hdr.Ts = unix.NsecToTimeval(ci.Timestamp.UnixNano())
-	hdr.Caplen = uint32(len(data))
+	hdr.Caplen = uint32(len(data)) // Trust actual length over ci.Length.
 	hdr.Len = uint32(ci.Length)
+	// unsafe.SliceData rather than &data[0]: data may be empty (a record with
+	// caplen 0), which libpcap handles but indexing would panic on.
 	e, _, _ := purego.SyscallN(pcapOfflineFilterPtr,
-		uintptr(unsafe.Pointer(&b.bpf.bpf)),
+		uintptr(unsafe.Pointer(&b.bpf.bpf.abi)),
 		uintptr(unsafe.Pointer(&hdr)),
 		uintptr(unsafe.Pointer(unsafe.SliceData(data))),
 	)
+	// The call keeps only the bpfFilter alive, not b. Keep b alive too, so its
+	// finalizer cannot free the instructions while libpcap still runs them.
+	runtime.KeepAlive(b)
 	return e != 0
 }
 
 func (p *Handle) pcapSetfilter(bpf pcapBpfProgram) error {
-	e, _, _ := purego.SyscallN(pcapSetfilterPtr, uintptr(p.cptr), uintptr(unsafe.Pointer(&bpf)))
+	// The installed filter uses its own copy of the instructions.
+	e, _, _ := purego.SyscallN(pcapSetfilterPtr, uintptr(p.cptr), uintptr(unsafe.Pointer(&bpf.abi)))
+	runtime.KeepAlive(bpf)
 	if pcapCint(e) < 0 {
 		return p.pcapGeterr()
 	}

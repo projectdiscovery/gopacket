@@ -24,6 +24,7 @@ func bytePtrToString(r uintptr) string {
 	if r == 0 {
 		return ""
 	}
-	bval := (*[1 << 30]byte)(unsafe.Pointer(r))
+	// r is C memory, not Go memory, so reading it as a pointer is safe.
+	bval := (*[1 << 30]byte)(*(*unsafe.Pointer)(unsafe.Pointer(&r)))
 	return byteSliceToString(bval[:])
 }

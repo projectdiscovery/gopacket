@@ -37,7 +37,7 @@ func TestPcapBpfInstructionSize(t *testing.T) {
 }
 
 func TestPcapBpfProgramLayout(t *testing.T) {
-	var p pcapBpfProgram
+	var p pcapBpfProgramABI
 	ptrSize := unsafe.Sizeof(uintptr(0))
 
 	expectedSize := uintptr(4)
@@ -47,7 +47,7 @@ func TestPcapBpfProgramLayout(t *testing.T) {
 		expectedSize = 8 // 4 byte uint32 + 4 byte pointer
 	}
 	if sz := unsafe.Sizeof(p); sz != expectedSize {
-		t.Errorf("sizeof(pcapBpfProgram) = %d, want %d (ptrSize=%d)", sz, expectedSize, ptrSize)
+		t.Errorf("sizeof(pcapBpfProgramABI) = %d, want %d (ptrSize=%d)", sz, expectedSize, ptrSize)
 	}
 }
 

@@ -51,10 +51,10 @@ type pcapBpfInstruction struct {
 	K    uint32
 }
 
-// pcapBpfProgram mirrors C's struct bpf_program.
+// pcapBpfProgramABI mirrors C's struct bpf_program.
 // Go's natural alignment inserts correct padding between Len and Insns
 // on 64-bit (4 bytes padding) vs 32-bit (no padding).
-type pcapBpfProgram struct {
+type pcapBpfProgramABI struct {
 	Len   uint32
 	Insns *pcapBpfInstruction
 }
