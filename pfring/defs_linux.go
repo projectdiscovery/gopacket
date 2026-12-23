@@ -27,11 +27,11 @@ const (
 
 // cluster_type enum values from <linux/pf_ring.h>.
 const (
-	clusterPerFlow         = 0
-	clusterRoundRobin      = 1
-	clusterPerFlow2Tuple   = 2
-	clusterPerFlow4Tuple   = 3
-	clusterPerFlow5Tuple   = 4
+	clusterPerFlow          = 0
+	clusterRoundRobin       = 1
+	clusterPerFlow2Tuple    = 2
+	clusterPerFlow4Tuple    = 3
+	clusterPerFlow5Tuple    = 4
 	clusterPerFlowTCP5Tuple = 5
 )
 
@@ -58,23 +58,24 @@ type pfringStats struct {
 // Offsets within the packed pfring_pkthdr struct for parsing after pfring_recv.
 //
 // pfring_pkthdr layout (packed):
-//   struct timeval ts;                    // timevalSize bytes
-//   u_int32_t     caplen;                // 4 bytes
-//   u_int32_t     len;                   // 4 bytes
-//   struct pfring_extended_pkthdr {      // begins at timevalSize + 8
-//     u_int64_t   timestamp_ns;          //   8 bytes (offset 0)
-//     u_int32_t   flags;                 //   4 bytes (offset 8)
-//     u_int8_t    rx_direction;          //   1 byte  (offset 12)
-//     int32_t     if_index;              //   4 bytes (offset 13)
-//     ...
-//   } extended_hdr;
+//
+//	struct timeval ts;                    // timevalSize bytes
+//	u_int32_t     caplen;                // 4 bytes
+//	u_int32_t     len;                   // 4 bytes
+//	struct pfring_extended_pkthdr {      // begins at timevalSize + 8
+//	  u_int64_t   timestamp_ns;          //   8 bytes (offset 0)
+//	  u_int32_t   flags;                 //   4 bytes (offset 8)
+//	  u_int8_t    rx_direction;          //   1 byte  (offset 12)
+//	  int32_t     if_index;              //   4 bytes (offset 13)
+//	  ...
+//	} extended_hdr;
 var (
-	timevalSize     = int(unsafe.Sizeof(unix.Timeval{}))
-	offsetCaplen    = timevalSize
-	offsetLen       = timevalSize + 4
-	offsetExtHdr    = timevalSize + 8
-	offsetTsNs      = offsetExtHdr + 0
-	offsetIfIndex   = offsetExtHdr + 13
+	timevalSize   = int(unsafe.Sizeof(unix.Timeval{}))
+	offsetCaplen  = timevalSize
+	offsetLen     = timevalSize + 4
+	offsetExtHdr  = timevalSize + 8
+	offsetTsNs    = offsetExtHdr + 0
+	offsetIfIndex = offsetExtHdr + 13
 )
 
 // pfringPkthdrBufSize is a generous upper bound for the pfring_pkthdr struct.

@@ -10,5 +10,5 @@ type Batch struct{}
 func NewBatch(_ socketFD, _, _ int) *Batch { return nil }
 
 func (b *Batch) Add(_ []byte, _ [4]byte) error { return nil }
-func (b *Batch) Flush() error                   { return nil }
-func (b *Batch) Len() int                       { return 0 }
+func (b *Batch) Flush() error                  { return nil }
+func (b *Batch) Len() int                      { return 0 }
